@@ -31,11 +31,13 @@ import org.graalvm.nativeimage.c.struct.RawStructure;
 import org.graalvm.word.UnsignedWord;
 import org.graalvm.word.impl.Word;
 
-import com.oracle.svm.core.c.NonmovableArray;
-import com.oracle.svm.core.c.NonmovableObjectArray;
+import com.oracle.svm.guest.staging.core.c.NonmovableArray;
+import com.oracle.svm.guest.staging.core.c.NonmovableObjectArray;
 import com.oracle.svm.core.code.InstalledCodeObserver.InstalledCodeObserverHandle;
 import com.oracle.svm.core.deopt.SubstrateInstalledCode;
-import com.oracle.svm.core.heap.RuntimeCodeInfoGCSupport;
+import com.oracle.svm.guest.staging.core.heap.RuntimeCodeInfoGCSupport;
+import com.oracle.svm.guest.staging.core.code.CodeInfo;
+import com.oracle.svm.guest.staging.core.code.UntetheredCodeInfo;
 import com.oracle.svm.shared.util.DuplicatedInNativeCode;
 import com.oracle.svm.shared.util.VMError;
 
@@ -169,13 +171,10 @@ interface CodeInfoImpl extends CodeInfo {
     @RawField
     void setCodeAndDataMemorySize(UnsignedWord codeAndDataMemorySize);
 
-    @RawField
-    void setRelativeIPOffset(UnsignedWord offset);
-
     /**
-     * The sizes that {@link RuntimeCodeInfoMemory} accounted for this structure. The sizes can grow
-     * after the structure was added (e.g., while the code is installed), so the accounted sizes are
-     * stored to subtract exactly the same values when the structure is removed.
+     * The sizes that {@link RuntimeCodeInfoMemory} currently includes in its counters for this
+     * code info. The sizes of a runtime-compiled code info are only known after it was added to
+     * {@link RuntimeCodeInfoMemory}, so the counters must subtract exactly what they added.
      */
     @RawField
     UnsignedWord getAccountedCodeSize();
@@ -194,6 +193,9 @@ interface CodeInfoImpl extends CodeInfo {
 
     @RawField
     void setAccountedNativeMetadataSize(UnsignedWord size);
+
+    @RawField
+    void setRelativeIPOffset(UnsignedWord offset);
 
     /**
      * An offset that enables us to store code in different memory regions while keeping the code

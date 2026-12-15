@@ -11,6 +11,8 @@ While `-H:+RuntimeClassLoading` is sufficient to allow `defineClass` to work, ad
   set `-H:+AllowJRTFileSystem` at build time, and ensure the `java.home` system property points to a JDK at run time.
   For example, pass `-Djava.home=...` when starting the native image.
   Note that the only requirement for this directory is to contain a `lib/modules` file with the necessary classes.
+  If the JDK module image is unavailable, the boot loader warns when it needs to look up a class in a package owned by a boot module.
+  Build the image with `-H:-WarnOnUnavailableBootClassLoader` to suppress warnings about an unset `java.home` or disabled JRT file system support.
 * If classes from the system (a.k.a. "App") class loader need to be loaded at run time, use `--initialize-at-run-time=jdk.internal.loader.ClassLoaders` at build time, and set the `java.class.path` system property at run time.
 
 Run-time-loaded classes can link to other run-time-loaded classes or to build-time-loaded classes.
@@ -19,9 +21,27 @@ Run-time class loading cannot reload a class that was already partially included
 This will result in errors if run-time-loaded classes try to use such removed methods or static fields.
 A typical way to address this is to use `-H:Preserve=package=...` at build time to ensure all methods and fields of a package are included in the native image.
 
-To enable just-in-time (JIT) compilation of run-time-loaded bytecode, use `-H:+GraalJITCompileAtRuntime`.
+### Preservation Option Argument Files
+
+You can keep preservation selections in an [argument file with option-value continuations](../../docs/reference-manual/native-image/BuildOptions.md#argument-files):
+
+```text
+# native-image: value-continuations
+
+# Library scope
+-H:Preserve=...
+    package=my.library.*
+    module=java.logging
+```
+
+Pass this file as `native-image @preserve.args ...`.
+The driver expands the section into `-H:Preserve=package=my.library.*,module=java.logging`.
+`Preserve` remains an application build choice and cannot be embedded in a library's _native-image.properties_.
 
 ### Runtime Compilation Mode Options
+
+Use `-H:+GraalJITCompileAtRuntime` at build time to include Ristretto in the image for just-in-time (JIT) compilation of run-time-loaded bytecode.
+This also makes the additional run-time options described below available in the resulting image.
 
 Ristretto-enabled images recognize the HotSpot-style run-time options `-Xint`, `-Xmixed`, and
 `-Xcomp`. `-Xint` disables run-time compilation and uses the interpreter; `-Xmixed` enables

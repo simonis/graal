@@ -25,8 +25,8 @@
 package com.oracle.svm.hosted.imagelayer;
 
 import static com.oracle.graal.pointsto.util.AnalysisError.guarantee;
-import static com.oracle.svm.core.classinitialization.ClassInitializationInfo.InitState.FullyInitialized;
-import static com.oracle.svm.core.classinitialization.ClassInitializationInfo.InitState.InitializationError;
+import static com.oracle.svm.guest.staging.core.classinitialization.ClassInitializationInfo.InitState.FullyInitialized;
+import static com.oracle.svm.guest.staging.core.classinitialization.ClassInitializationInfo.InitState.InitializationError;
 import static com.oracle.svm.hosted.imagelayer.SVMImageLayerSnapshotUtil.CLASS_INIT_NAME;
 import static com.oracle.svm.hosted.imagelayer.SVMImageLayerSnapshotUtil.CONSTRUCTOR_NAME;
 import static com.oracle.svm.hosted.imagelayer.SVMImageLayerSnapshotUtil.PERSISTED;
@@ -34,6 +34,7 @@ import static com.oracle.svm.hosted.lambda.LambdaParser.createMethodGraph;
 
 import java.lang.invoke.MethodType;
 import java.lang.reflect.Constructor;
+import java.lang.reflect.Modifier;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -42,6 +43,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.stream.IntStream;
@@ -72,11 +74,11 @@ import com.oracle.graal.pointsto.meta.BaseLayerMethod;
 import com.oracle.graal.pointsto.meta.BaseLayerType;
 import com.oracle.graal.pointsto.util.AnalysisError;
 import com.oracle.graal.pointsto.util.CompletionExecutor.DebugContextRunnable;
-import com.oracle.svm.core.classinitialization.ClassInitializationInfo;
-import com.oracle.svm.core.hub.DynamicHub;
+import com.oracle.svm.guest.staging.core.classinitialization.ClassInitializationInfo;
 import com.oracle.svm.core.imagelayer.ImageLayerBuildingSupport;
 import com.oracle.svm.core.imagelayer.LayeredImageOptions;
 import com.oracle.svm.core.meta.MethodRefSupport;
+import com.oracle.svm.guest.staging.core.hub.DynamicHub;
 import com.oracle.svm.guest.staging.meta.MethodPointer;
 import com.oracle.svm.core.reflect.proxy.DynamicProxySupport;
 import com.oracle.svm.core.reflect.serialize.SerializationSupport;
@@ -90,6 +92,7 @@ import com.oracle.svm.hosted.imagelayer.BaseLayerMethodResolver.BaseLayerProvide
 import com.oracle.svm.hosted.imagelayer.BaseLayerMethodResolver.PersistedMethod;
 import com.oracle.svm.hosted.jni.JNIAccessFeature;
 import com.oracle.svm.hosted.lambda.LambdaParser;
+import com.oracle.svm.hosted.methodhandles.BoundMethodHandleSpeciesSupport;
 import com.oracle.svm.hosted.meta.HostedField;
 import com.oracle.svm.hosted.meta.HostedType;
 import com.oracle.svm.hosted.meta.HostedUniverse;
@@ -99,6 +102,7 @@ import com.oracle.svm.hosted.sboutlining.OutlinedSBMethodSupport;
 import com.oracle.svm.hosted.snapshot.c.CGlobalDataInfoData;
 import com.oracle.svm.hosted.snapshot.constant.ConstantReferenceData;
 import com.oracle.svm.hosted.snapshot.dynamichub.DynamicHubInfoData;
+import com.oracle.svm.hosted.snapshot.dynamichub.ObjectLayoutData;
 import com.oracle.svm.hosted.snapshot.elements.PersistedAnalysisFieldData;
 import com.oracle.svm.hosted.snapshot.elements.PersistedAnalysisMethodData;
 import com.oracle.svm.hosted.snapshot.elements.PersistedAnalysisMethodData.WrappedMethod;
@@ -385,8 +389,7 @@ public class SVMImageLayerLoader extends ImageLayerLoader implements AutoCloseab
             DynamicHub rawTargetConstructorHub = typeToHub(rawTargetConstructorType);
             SerializationSupport.currentLayer().addConstructorAccessor(rawDeclaringHub, rawTargetConstructorHub, SerializationFeature.getConstructorAccessor(constructor));
             Class<?> constructorAccessor = SerializationSupport.getHostedSerializationConstructorAccessor(rawDeclaringHub, rawTargetConstructorHub).getClass();
-            verifyClassIdentityHashCode(constructorAccessor, typeData);
-            metaAccess.lookupJavaType(constructorAccessor);
+            verifyClassIdentityHashCodeAndLookupType(constructorAccessor, typeData);
             return true;
         } else if (wrappedType.isLambda()) {
             WrappedType.Lambda.Loader lambda = wrappedType.getLambda();
@@ -401,27 +404,29 @@ public class SVMImageLayerLoader extends ImageLayerLoader implements AutoCloseab
             if (lambdaClass == null) {
                 return false;
             }
-            verifyClassIdentityHashCode(lambdaClass, typeData);
-            metaAccess.lookupJavaType(lambdaClass);
+            verifyClassIdentityHashCodeAndLookupType(lambdaClass, typeData);
             return types.containsKey(typeData.getId());
         } else if (wrappedType.isProxyType()) {
             Class<?>[] interfaces = SnapshotAdapters.toArray(typeData.getInterfaces(), tid -> OriginalClassProvider.getJavaClass(getAnalysisTypeForBaseLayerId(tid)), Class[]::new);
             Class<?> proxy = DynamicProxySupport.singleton().getProxyClassHosted(interfaces);
-            verifyClassIdentityHashCode(proxy, typeData);
-            metaAccess.lookupJavaType(proxy);
+            verifyClassIdentityHashCodeAndLookupType(proxy, typeData);
             return true;
+        } else if (wrappedType.isBoundMethodHandleSpecies()) {
+            Class<?> speciesClass = BoundMethodHandleSpeciesSupport.recreateSpecies(wrappedType.getBoundMethodHandleSpecies());
+            verifyClassIdentityHashCodeAndLookupType(speciesClass, typeData);
+            return types.containsKey(typeData.getId());
         }
         return false;
     }
 
-    private void verifyClassIdentityHashCode(Class<?> clazz, PersistedAnalysisTypeData.Loader typeData) {
+    private void verifyClassIdentityHashCodeAndLookupType(Class<?> clazz, PersistedAnalysisTypeData.Loader typeData) {
         Integer identityHashCode = constantLoader.getClassIdentityHashCode(typeData.getId());
-        if (identityHashCode == null) {
-            /* A type tracked through analysis need not have a persisted Class constant. */
-            return;
+        /* A type tracked through analysis need not have a persisted Class constant. */
+        if (identityHashCode != null) {
+            int actualHashCode = clazz.hashCode();
+            VMError.guarantee(actualHashCode == identityHashCode, "The identity hash code of generated class %s was already set to %d instead of %d", clazz, actualHashCode, identityHashCode);
         }
-        int actualHashCode = clazz.hashCode();
-        VMError.guarantee(actualHashCode == identityHashCode, "The identity hash code of generated class %s was already set to %d instead of %d", clazz, actualHashCode, identityHashCode);
+        metaAccess.lookupJavaType(clazz);
     }
 
     private void loadMethodHandleTargets(ResolvedJavaMethod m, BigBang bigBang) {
@@ -948,15 +953,6 @@ public class SVMImageLayerLoader extends ImageLayerLoader implements AutoCloseab
         analysisMethod.setCompilationBehavior(compilationBehavior);
     }
 
-    private PersistedAnalysisMethodData.Loader getMethodData(AnalysisMethod analysisMethod) {
-        if (analysisMethod.getWrapped() instanceof BaseLayerMethod m) {
-            return findMethod(m.getBaseLayerId());
-        }
-        String descriptor = imageLayerSnapshotUtil.getMethodDescriptor(analysisMethod);
-        Integer id = methodDescriptorToBaseLayerId.get(descriptor);
-        return (id != null) ? findMethod(id) : null;
-    }
-
     public SnapshotStructList.Loader<DynamicHubInfoData.Loader> getDynamicHubInfos() {
         return snapshot.getDynamicHubInfos();
     }
@@ -971,6 +967,17 @@ public class SVMImageLayerLoader extends ImageLayerLoader implements AutoCloseab
         return result;
     }
 
+    /** Returns the layout fixed by a previous layer's installed hub, if any. */
+    private ObjectLayoutData.Loader getPersistedObjectLayout(AnalysisType type) {
+        if (!type.isInSharedLayer()) {
+            return null;
+        }
+        var typeData = findType(getBaseLayerTypeId(type));
+        guarantee(typeData.hasObjectLayout(), "Missing object layout metadata for %s. Rebuild the shared layer with this version of Native Image.", type);
+        var layout = typeData.getObjectLayout();
+        return layout.getInstalled() ? layout : null;
+    }
+
     public void verifyObjectLayoutCompatibility(HostedType type) {
         if (type.getWrapped().getWrapped() instanceof BaseLayerType) {
             /*
@@ -981,16 +988,16 @@ public class SVMImageLayerLoader extends ImageLayerLoader implements AutoCloseab
             return;
         }
 
-        var layout = constantLoader.getPersistedHubLayout(type.getWrapped());
+        var layout = getPersistedObjectLayout(type.getWrapped());
         if (layout == null) {
             /* No hub was installed in a shared layer, so there is no layout to preserve. */
             return;
         }
 
         DynamicHub hub = type.getHub();
-        verifyLayoutProperty(type, "layoutEncoding", layout.layoutEncoding(), hub.getLayoutEncoding());
-        verifyLayoutProperty(type, "monitorOffset", layout.monitorOffset(), hub.getMonitorOffset());
-        verifyLayoutProperty(type, "identityHashOffset", layout.identityHashOffset(), hub.getIdentityHashOffsetOrZero());
+        verifyLayoutProperty(type, "layoutEncoding", layout.getLayoutEncoding(), hub.getLayoutEncoding());
+        verifyLayoutProperty(type, "monitorOffset", layout.getMonitorOffset(), hub.getMonitorOffset());
+        verifyLayoutProperty(type, "identityHashOffset", layout.getIdentityHashOffset(), hub.getIdentityHashOffsetOrZero());
 
         for (HostedField field : type.getInstanceFields(true)) {
             if (field.hasLocation()) {
@@ -1186,9 +1193,6 @@ public class SVMImageLayerLoader extends ImageLayerLoader implements AutoCloseab
     }
 
     private int getBaseLayerFieldId(AnalysisField analysisField) {
-        if (analysisField.wrapped instanceof BaseLayerField baseLayerField) {
-            return baseLayerField.getBaseLayerId();
-        }
         PersistedAnalysisFieldData.Loader fieldData = getFieldData(analysisField);
         if (fieldData == null) {
             /* The field was not reachable in the base image */
@@ -1236,31 +1240,6 @@ public class SVMImageLayerLoader extends ImageLayerLoader implements AutoCloseab
         analysisField.setPosition(fieldData.getPosition());
     }
 
-    private PersistedAnalysisFieldData.Loader getFieldData(AnalysisField analysisField) {
-        if (analysisField.wrapped instanceof BaseLayerField baseLayerField) {
-            return findField(baseLayerField.getBaseLayerId());
-        }
-        String declTypeDescriptor = imageLayerSnapshotUtil.getTypeDescriptor(analysisField.getDeclaringClass());
-        Integer declTypeId = typeDescriptorToBaseLayerId.get(declTypeDescriptor);
-        if (declTypeId == null) {
-            return null;
-        }
-        PersistedAnalysisTypeData.Loader typeData = findType(declTypeId);
-        SnapshotPrimitiveList.Int.Loader fieldIds;
-        if (analysisField.isStatic()) {
-            fieldIds = typeData.getStaticFieldIds();
-        } else {
-            fieldIds = typeData.getInstanceFieldIds();
-        }
-        for (int i = 0; i < fieldIds.size(); i++) {
-            PersistedAnalysisFieldData.Loader fieldData = findField(fieldIds.get(i));
-            if (fieldData != null && analysisField.getName().equals(fieldData.getName())) {
-                return fieldData;
-            }
-        }
-        return null;
-    }
-
     public void postFutureBigbangTasks() {
         BigBang bigbang = universe.getBigbang();
         guarantee(bigbang != null, "Those tasks should only be executed when the bigbang is not null.");
@@ -1290,6 +1269,14 @@ public class SVMImageLayerLoader extends ImageLayerLoader implements AutoCloseab
 
     public ImageHeapConstant getOrCreateConstant(int id) {
         return constantLoader.getOrCreateConstant(id);
+    }
+
+    public void forEachPersistedProxyName(BiConsumer<String, String> consumer) {
+        for (var type : snapshot.getTypes()) {
+            if (type.getWrappedType().isProxyType()) {
+                consumer.accept(type.getDescriptor(), type.getClassName());
+            }
+        }
     }
 
     /** Visits the relinked hosted objects for all persisted base-layer MethodTypes. */
@@ -1357,34 +1344,82 @@ public class SVMImageLayerLoader extends ImageLayerLoader implements AutoCloseab
         instance.readFieldValue(universe.lookup(SVMImageLayerSnapshotUtil.COMPANION));
     }
 
-    public boolean isReachableInPreviousLayer(AnalysisType type) {
-        return getPropertyInPreviousLayer(type, PersistedAnalysisTypeData.Loader::getIsReachable);
+    /** Queries persisted reachability without importing the type into the analysis universe. */
+    public boolean isReachableInPreviousLayer(ResolvedJavaType type) {
+        var data = getTypeData(type);
+        return data != null && data.getIsReachable();
     }
 
-    public boolean isInstantiatedInPreviousLayer(AnalysisType type) {
-        return getPropertyInPreviousLayer(type, PersistedAnalysisTypeData.Loader::getIsInstantiated);
+    public boolean isInstantiatedInPreviousLayer(ResolvedJavaType type) {
+        var data = getTypeData(type);
+        return data != null && data.getIsInstantiated();
     }
 
-    private boolean getPropertyInPreviousLayer(AnalysisType type, Function<PersistedAnalysisTypeData.Loader, Boolean> propertyGetter) {
-        Integer typeId;
-        if (type.getWrapped() instanceof BaseLayerType baseLayerType) {
-            typeId = baseLayerType.getBaseLayerId();
-        } else {
-            /*
-             * Types that cannot be loaded manually can be duplicated and can get a new type id even
-             * if they were in a shared layer. In this case, using the type identifier can still
-             * retrieve the id from the shared layer.
-             */
-            String typeDescriptor = imageLayerSnapshotUtil.getTypeDescriptor(type);
-            typeId = typeDescriptorToBaseLayerId.get(typeDescriptor);
+    public boolean isReachableInPreviousLayer(ResolvedJavaMethod method) {
+        var data = getMethodData(method);
+        return data != null && (data.getIsInlined() || (!Modifier.isAbstract(data.getModifiers()) && (data.getIsImplementationInvoked() || data.getIsIntrinsicMethod())));
+    }
+
+    public boolean isReachableInPreviousLayer(ResolvedJavaField field) {
+        var data = getFieldData(field);
+        return data != null && (data.getIsAccessed() || data.getIsRead() || (data.getIsWritten() && (Modifier.isVolatile(data.getModifiers()) || data.getStorageKind() == JavaKind.Object)));
+    }
+
+    private PersistedAnalysisTypeData.Loader getTypeData(ResolvedJavaType type) {
+        ResolvedJavaType wrappedType = type instanceof AnalysisType analysisType ? analysisType.getWrapped() : universe.getSubstitutions().lookup(type);
+        if (wrappedType instanceof BaseLayerType baseLayerType) {
+            return findType(baseLayerType.getBaseLayerId());
         }
-        if (typeId != null) {
-            var typeInfo = findType(typeId);
-            if (typeInfo != null) {
-                return propertyGetter.apply(typeInfo);
+        /*
+         * Types that cannot be loaded manually can be duplicated and can get a new type id even
+         * if they were in a shared layer. In this case, using the type identifier can still
+         * retrieve the id from the shared layer.
+         */
+        String typeDescriptor = imageLayerSnapshotUtil.getTypeDescriptor(type, universe.getSubstitutions());
+        Integer typeId = typeDescriptorToBaseLayerId.get(typeDescriptor);
+        return typeId == null ? null : findType(typeId);
+    }
+
+    private PersistedAnalysisMethodData.Loader getMethodData(ResolvedJavaMethod method) {
+        ResolvedJavaMethod substitutedMethod = method instanceof AnalysisMethod ? method : universe.getSubstitutions().lookup(method);
+        ResolvedJavaMethod wrapped = substitutedMethod instanceof AnalysisMethod aMethod ? aMethod.getWrapped() : substitutedMethod;
+        if (wrapped instanceof BaseLayerMethod m) {
+            return findMethod(m.getBaseLayerId());
+        }
+        String descriptor = substitutedMethod instanceof AnalysisMethod analysisMethod ? imageLayerSnapshotUtil.getMethodDescriptor(analysisMethod)
+                        : imageLayerSnapshotUtil.getMethodDescriptor(substitutedMethod, universe, this::lookupSnapshotTypeId);
+        Integer id = methodDescriptorToBaseLayerId.get(descriptor);
+        return (id != null) ? findMethod(id) : null;
+    }
+
+    private int lookupSnapshotTypeId(ResolvedJavaType type) {
+        var data = getTypeData(type);
+        return data == null ? -1 : data.getId();
+    }
+
+    private PersistedAnalysisFieldData.Loader getFieldData(ResolvedJavaField field) {
+        ResolvedJavaField substitutedField = field instanceof AnalysisField ? field : universe.getSubstitutions().lookup(field);
+        ResolvedJavaField wrapped = substitutedField instanceof AnalysisField aField ? aField.wrapped : substitutedField;
+        if (wrapped instanceof BaseLayerField baseLayerField) {
+            return findField(baseLayerField.getBaseLayerId());
+        }
+        PersistedAnalysisTypeData.Loader typeData = getTypeData(substitutedField.getDeclaringClass());
+        if (typeData == null) {
+            return null;
+        }
+        SnapshotPrimitiveList.Int.Loader fieldIds;
+        if (substitutedField.isStatic()) {
+            fieldIds = typeData.getStaticFieldIds();
+        } else {
+            fieldIds = typeData.getInstanceFieldIds();
+        }
+        for (int i = 0; i < fieldIds.size(); i++) {
+            PersistedAnalysisFieldData.Loader fieldData = findField(fieldIds.get(i));
+            if (fieldData != null && substitutedField.getName().equals(fieldData.getName())) {
+                return fieldData;
             }
         }
-        return false;
+        return null;
     }
 
     public record LayeredSimulationResult(boolean successful, EconomicMap<AnalysisField, JavaConstant> staticFieldValues) {

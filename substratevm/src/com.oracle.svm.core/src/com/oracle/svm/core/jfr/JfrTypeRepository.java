@@ -48,10 +48,10 @@ import com.oracle.svm.core.collections.AbstractUninterruptibleHashtable;
 import com.oracle.svm.core.collections.UninterruptibleEntry;
 import com.oracle.svm.guest.staging.core.heap.RestrictHeapAccess;
 import com.oracle.svm.core.headers.LibC;
-import com.oracle.svm.core.hub.DynamicHub;
-import com.oracle.svm.core.hub.LayoutEncoding;
+import com.oracle.svm.guest.staging.core.hub.DynamicHub;
 import com.oracle.svm.core.jdk.Target_java_lang_ClassLoader;
 import com.oracle.svm.core.jdk.UninterruptibleUtils;
+import com.oracle.svm.guest.staging.core.hub.LayoutEncoding;
 import com.oracle.svm.shared.Uninterruptible;
 import com.oracle.svm.core.jfr.traceid.JfrTraceId;
 import com.oracle.svm.core.jfr.traceid.JfrEpoch;
@@ -755,10 +755,8 @@ public class JfrTypeRepository implements JfrRepository {
      */
     private void setPackageNameAndLength(Class<?> clazz, PackageEntry target) {
         DynamicHub hub = DynamicHub.fromClass(clazz);
-        if (!LayoutEncoding.isHybrid(hub.getLayoutEncoding())) {
-            while (hub.hubIsArray()) {
-                hub = hub.getComponentType();
-            }
+        if (!LayoutEncoding.isHybrid(hub.getLayoutEncoding()) && hub.getArrayDimensions() != 0) {
+            hub = hub.getArrayElementalHub();
         }
 
         if (hub.isPrimitive()) {

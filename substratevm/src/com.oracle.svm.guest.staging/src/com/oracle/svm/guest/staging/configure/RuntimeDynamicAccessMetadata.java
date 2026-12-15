@@ -36,6 +36,7 @@ import org.graalvm.nativeimage.dynamicaccess.AccessCondition;
 import org.graalvm.nativeimage.impl.TypeReachabilityCondition;
 
 import com.oracle.svm.guest.staging.GuestStagingDependencyBridge;
+import com.oracle.svm.guest.staging.core.hub.DynamicHub;
 import com.oracle.svm.shared.util.LogUtils;
 import com.oracle.svm.shared.util.VMError;
 
@@ -206,8 +207,37 @@ public class RuntimeDynamicAccessMetadata {
     /*
      * Used in snippets, returns true only if the condition was already satisfied beforehand.
      */
-    public final boolean fastPathSatisfied() {
+    public final boolean isKnownSatisfied() {
         return satisfied;
+    }
+
+    /**
+     * A member can be queried under any of its registrations. Reading a field or invoking an
+     * executable requires a registration that also grants access.
+     */
+    public RuntimeDynamicAccessMetadata queryConditions() {
+        return this;
+    }
+
+    public RuntimeDynamicAccessMetadata withQueryConditions(RuntimeDynamicAccessMetadata queryMetadata) {
+        if (Arrays.equals(conditions, queryMetadata.conditions)) {
+            return this;
+        }
+        return new MemberAccessMetadata(this, queryMetadata);
+    }
+
+    private static final class MemberAccessMetadata extends RuntimeDynamicAccessMetadata {
+        private final RuntimeDynamicAccessMetadata queryMetadata;
+
+        MemberAccessMetadata(RuntimeDynamicAccessMetadata access, RuntimeDynamicAccessMetadata queryMetadata) {
+            super(access.conditions, access.preserved);
+            this.queryMetadata = queryMetadata;
+        }
+
+        @Override
+        public RuntimeDynamicAccessMetadata queryConditions() {
+            return queryMetadata;
+        }
     }
 
     public boolean isPreserved() {
@@ -270,7 +300,7 @@ public class RuntimeDynamicAccessMetadata {
 
     private static boolean isSatisfied(Object condition) {
         if (condition instanceof Class<?> typeReachedCondition) {
-            return GuestStagingDependencyBridge.singleton().isTypeReached(typeReachedCondition);
+            return DynamicHub.fromClass(typeReachedCondition).isReached();
         } else {
             throw VMError.shouldNotReachHere("Only typeReached condition is supported.");
         }

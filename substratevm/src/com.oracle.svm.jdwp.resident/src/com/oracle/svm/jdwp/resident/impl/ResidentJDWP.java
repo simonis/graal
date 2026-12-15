@@ -42,13 +42,13 @@ import com.oracle.svm.core.SubstrateTarget;
 import com.oracle.svm.core.code.FrameInfoQueryResult;
 import com.oracle.svm.core.code.FrameSourceInfo;
 import com.oracle.svm.core.deopt.DeoptState;
-import com.oracle.svm.core.hub.DynamicHub;
 import com.oracle.svm.core.hub.registry.ClassRegistries;
 import com.oracle.svm.core.interpreter.InterpreterFrameSourceInfo;
 import com.oracle.svm.core.meta.SubstrateObjectConstant;
 import com.oracle.svm.core.thread.ThreadsLock;
 import com.oracle.svm.core.thread.VMThreads;
 import com.oracle.svm.espresso.shared.resolver.CallKind;
+import com.oracle.svm.guest.staging.core.hub.DynamicHub;
 import com.oracle.svm.interpreter.DebuggerSupport;
 import com.oracle.svm.interpreter.InterpreterFrame;
 import com.oracle.svm.interpreter.InterpreterToVM;
@@ -1522,11 +1522,8 @@ public final class ResidentJDWP implements JDWP {
     }
 
     private static Class<?> getElementalClass(Class<?> clazz) {
-        Class<?> elemental = clazz;
-        while (elemental.isArray()) {
-            elemental = elemental.getComponentType();
-        }
-        return elemental;
+        DynamicHub hub = DynamicHub.fromClass(clazz);
+        return hub.getArrayDimensions() == 0 ? clazz : DynamicHub.toClass(hub.getArrayElementalHub());
     }
 
     /**

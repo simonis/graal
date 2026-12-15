@@ -24,6 +24,7 @@
  */
 package com.oracle.svm.core.gc.shared;
 
+import com.oracle.svm.core.jdk.management.VMManagementBean;
 import java.lang.management.ManagementFactory;
 import java.lang.management.MemoryPoolMXBean;
 import java.lang.management.MemoryType;
@@ -45,7 +46,7 @@ import sun.management.Util;
  * A memory pool of a native GC, see {@link NativeGCMXBeanSupport}. The heap pools are collected,
  * the non-heap pools (image heap and metaspace) are not. Usage thresholds are not supported yet.
  */
-public final class NativeGCMemoryPoolMXBean extends AbstractMXBean implements MemoryPoolMXBean {
+public final class NativeGCMemoryPoolMXBean extends AbstractMXBean implements MemoryPoolMXBean, VMManagementBean {
     private final NativeGCMXBeanSupport support;
     private final int poolIndex;
     private final String name;

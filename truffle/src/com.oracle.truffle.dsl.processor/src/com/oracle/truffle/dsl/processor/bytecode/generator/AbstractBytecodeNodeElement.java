@@ -66,6 +66,7 @@ import javax.lang.model.type.TypeMirror;
 import javax.lang.model.util.ElementFilter;
 
 import com.oracle.truffle.dsl.processor.ProcessorContext;
+import com.oracle.truffle.dsl.processor.bytecode.model.BytecodeDSLModel.BytecodeIndexMode;
 import com.oracle.truffle.dsl.processor.bytecode.model.BytecodeDSLModel.LoadIllegalLocalStrategy;
 import com.oracle.truffle.dsl.processor.bytecode.model.InstructionModel;
 import com.oracle.truffle.dsl.processor.bytecode.model.InstructionModel.ImmediateKind;
@@ -263,7 +264,7 @@ final class AbstractBytecodeNodeElement extends AbstractElement {
         this.add(createTranslateBytecodeIndex());
         this.add(createCreateTransition());
         transition = this.add(createTransition());
-        if (parent.model.hasYieldOperation() && parent.model.enableInstructionTracing) {
+        if (parent.model.enableInstructionTracing) {
             this.add(createIsInstructionTracingEnabled());
         }
 
@@ -277,14 +278,14 @@ final class AbstractBytecodeNodeElement extends AbstractElement {
     }
 
     private boolean needsStableBciRemappings() {
-        return parent.model.enableInstructionRewriting || parent.model.enableTagInstrumentation;
+        return parent.model.needsStableBciRemappings();
     }
 
     private CodeExecutableElement createIsInstructionTracingEnabled() {
-        CodeExecutableElement ex = new CodeExecutableElement(Set.of(PRIVATE, FINAL), type(boolean.class), "isInstructionTracingEnabled");
+        CodeExecutableElement ex = new CodeExecutableElement(Set.of(PRIVATE), type(boolean.class), "isInstructionTracingEnabled");
         CodeTreeBuilder b = ex.createBuilder();
         b.startReturn();
-        b.string(parent.configEncoder.checkInstructionTracingEnabled(parent.configEncoder.decodeInstrumentations("this.configEncoding")));
+        b.string(parent.configEncoder.checkInstructionTracingBit("this.configEncoding"));
         b.end();
         return ex;
     }
@@ -357,9 +358,9 @@ final class AbstractBytecodeNodeElement extends AbstractElement {
 
         b.declaration(type(int.class), "frameIndex", "USER_LOCALS_START_INDEX + localOffset");
         b.startIf().string("frame.isObject(frameIndex)").end().startBlock();
-        b.startReturn().string("frame.getObject(frameIndex)").end();
+        b.statement("return frame.getObject(frameIndex)");
         b.end();
-        b.statement("return null");
+        b.statement(parent.model.version.usesInvalidLocalMarker() ? "return INVALID" : "return null");
 
         return ex;
     }
@@ -405,10 +406,31 @@ final class AbstractBytecodeNodeElement extends AbstractElement {
         AbstractBytecodeNodeElement.buildVerifyLocalsIndex(b);
         buildVerifyFrameDescriptor(b, false);
         b.declaration(type(int.class), "frameIndex", "USER_LOCALS_START_INDEX + localOffset");
+        emitMaybeInvalidateLocalValue(b, "frameIndex");
+        emitMaybeRestoreDefaultLocalValue(b, "frameIndex", "value");
         b.startStatement();
         b.startCall("frame", BytecodeRootNodeElement.getSetMethod(type(Object.class))).string("frameIndex").string("value").end();
         b.end();
         return ex;
+    }
+
+    void emitMaybeRestoreDefaultLocalValue(CodeTreeBuilder b, String frameIndex, String value) {
+        if (parent.model.loadIllegalLocalStrategy == LoadIllegalLocalStrategy.DEFAULT_VALUE) {
+            b.startIf().string(value, " == DEFAULT_LOCAL_VALUE").end().startBlock();
+            b.startStatement().startCall("frame", "setObject").string(frameIndex).string("DEFAULT_LOCAL_VALUE").end(2);
+            b.statement("return");
+            b.end();
+        }
+    }
+
+    void emitMaybeInvalidateLocalValue(CodeTreeBuilder b, String frameIndex) {
+        if (!parent.model.version.usesInvalidLocalMarker()) {
+            return;
+        }
+        b.startIf().string("value == INVALID").end().startBlock();
+        b.statement("frame.clear(", frameIndex, ")");
+        b.statement("return");
+        b.end();
     }
 
     private CodeExecutableElement createSetLocalValueInternal() {
@@ -756,6 +778,7 @@ final class AbstractBytecodeNodeElement extends AbstractElement {
 
     private CodeExecutableElement createValidateBytecodes() {
         CodeExecutableElement validate = new CodeExecutableElement(Set.of(PRIVATE, FINAL), type(boolean.class), "validateBytecodes");
+        validate.addParameter(new CodeVariableElement(generic(List.class, parent.asType()), "roots"));
         CodeTreeBuilder b = validate.createBuilder();
 
         b.declaration(parent.asType(), "root");
@@ -1059,7 +1082,7 @@ final class AbstractBytecodeNodeElement extends AbstractElement {
         return validate;
     }
 
-    static boolean tryEmitRootNodeForLocalInstruction(CodeTreeBuilder b, InstructionValidationGroup group) {
+    private static boolean tryEmitRootNodeForLocalInstruction(CodeTreeBuilder b, InstructionValidationGroup group) {
         if (group.localVar()) {
             b.startAssign("root").string("this.getRoot()").end();
             return true;
@@ -1067,7 +1090,7 @@ final class AbstractBytecodeNodeElement extends AbstractElement {
             InstructionImmediate rootImmediate = group.immediates.stream() //
                             .filter(imm -> imm.kind() == ImmediateKind.LOCAL_ROOT) //
                             .findFirst().get();
-            b.startAssign("root").startCall("this.getRoot().getBytecodeRootNodeImpl").tree(BytecodeRootNodeElement.readImmediate("bc", "bci", rootImmediate)).end(2);
+            b.startAssign("root").startCall("roots", "get").tree(BytecodeRootNodeElement.readImmediate("bc", "bci", rootImmediate)).end(2);
             return true;
         }
         return false;
@@ -1263,7 +1286,8 @@ final class AbstractBytecodeNodeElement extends AbstractElement {
         CodeExecutableElement ex = new CodeExecutableElement(Set.of(FINAL), returnType, "transition");
         ex.addParameter(new CodeVariableElement(this.asType(), "bc"));
         ex.addParameter(new CodeVariableElement(type(long.class), "state"));
-        if (parent.model.needsCachedTagsTransition() || parent.model.traceTransition != null) {
+        boolean translateManualBci = parent.model.bytecodeIndexMode == BytecodeIndexMode.MANUAL && parent.model.isBytecodeUpdatable();
+        if (parent.model.needsCachedTagsTransition() || parent.model.traceTransition != null || translateManualBci) {
             ex.addParameter(new CodeVariableElement(types.FrameWithoutBoxing, "frame"));
         }
         if (parent.model.hasYieldOperation()) {
@@ -1330,6 +1354,14 @@ final class AbstractBytecodeNodeElement extends AbstractElement {
             }
             b.end(2);
             b.startAssign("newState").string(BytecodeRootNodeElement.encodeNewBci("newBci", "state")).end();
+            if (translateManualBci) {
+                b.lineComment("Translate the manually stored index independently of the execution index.");
+                b.startIf().string("frame.isLong(BCI_INDEX)").end().startBlock();
+                b.declaration(type(int.class), "storedBci", "(int) frame.getLong(BCI_INDEX)");
+                b.startIf().string("storedBci >= 0").end().startBlock();
+                parent.emitWriteBytecodeIndexToFrame(b, "frame", "translateBytecodeIndex(bc, storedBci)");
+                b.end(2);
+            }
             if (parent.model.overridesBytecodeDebugListenerMethod("onBytecodeStackTransition")) {
                 b.startStatement();
                 b.startCall("getRoot().onBytecodeStackTransition");
@@ -1359,9 +1391,16 @@ final class AbstractBytecodeNodeElement extends AbstractElement {
 
             b.startDeclaration(type(int.class), "localCount").startCall("bc.getLocalCount").string(transitionBciExpr).end(2);
             b.startFor().string("int localOffset = 0; localOffset < localCount; localOffset++").end().startBlock();
-            b.startIf().startCall("FRAMES.getTag").string("frame").string(BytecodeRootNodeElement.USER_LOCALS_START_INDEX + " + localOffset").end().string(" == ").staticReference(
-                            parent.frameTagsElement.getIllegal()).end().startBlock();
-            // Setting the cached tag for a cleared slot would pollute the tag to generic.
+            b.declaration(type(int.class), "frameIndex", BytecodeRootNodeElement.USER_LOCALS_START_INDEX + " + localOffset");
+            b.startDeclaration(type(byte.class), "frameTag").startCall("FRAMES.getTag").string("frame").string("frameIndex").end(2);
+            // Do not populate the cached tag if the slot is illegal or contains a default local value.
+            b.startIf().string("frameTag == ").staticReference(parent.frameTagsElement.getIllegal());
+            if (parent.model.loadIllegalLocalStrategy == LoadIllegalLocalStrategy.DEFAULT_VALUE) {
+                // The slot can be illegal if explicitly cleared with a local accessor; check both.
+                b.string(" || (frameTag == ").staticReference(parent.frameTagsElement.getObject());
+                b.string(" && ").startCall("FRAMES.getObject").string("frame").string("frameIndex").end().string(" == DEFAULT_LOCAL_VALUE)");
+            }
+            b.end().startBlock();
             b.statement("continue");
             b.end();
 

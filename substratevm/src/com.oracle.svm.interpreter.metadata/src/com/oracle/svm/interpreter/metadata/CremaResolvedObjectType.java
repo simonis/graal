@@ -30,7 +30,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 
-import com.oracle.svm.core.hub.DynamicHub;
+import com.oracle.svm.core.hub.DynamicHubUtils;
 import com.oracle.svm.core.hub.RuntimeClassLoading;
 import com.oracle.svm.core.hub.crema.CremaResolvedJavaMethod;
 import com.oracle.svm.core.hub.crema.CremaResolvedJavaRecordComponent;
@@ -56,6 +56,7 @@ import com.oracle.svm.espresso.classfile.descriptors.ParserSymbols;
 import com.oracle.svm.espresso.classfile.descriptors.Signature;
 import com.oracle.svm.espresso.classfile.descriptors.Symbol;
 import com.oracle.svm.espresso.classfile.descriptors.Type;
+import com.oracle.svm.guest.staging.core.hub.DynamicHub;
 import com.oracle.svm.shared.Uninterruptible;
 import com.oracle.svm.shared.singletons.MultiLayeredImageSingleton;
 import com.oracle.svm.shared.util.BasedOnJDKFile;
@@ -401,7 +402,7 @@ public final class CremaResolvedObjectType extends InterpreterResolvedObjectType
                  */
                 continue;
             }
-            ResolvedJavaType memberActualNestHost = DynamicHub.fromClass(memberHub.getNestHost()).getInterpreterType();
+            ResolvedJavaType memberActualNestHost = DynamicHubUtils.getInterpreterType(DynamicHub.fromClass(memberHub.getNestHost()));
             if (host != memberActualNestHost) {
                 // Skip nest members that do not declare 'this' as their host.
                 continue;

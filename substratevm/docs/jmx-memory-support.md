@@ -39,10 +39,7 @@
 ## Code cache (all GCs, fixed)
 
 - **Peak reset:** `resetPeakUsage()` of the two `runtime code cache` pools set the peak to 0. It now sets the peak to the current usage, as the `MemoryPoolMXBean` specification requires.
-- **Size accounting:**
-  - With non-isolated runtime compilation, the sizes of a `CodeInfo` were counted at its allocation and subtracted with their final values when it was freed. Native GCs always compile this way, and Serial does with `-H:-SupportCompileInIsolates`.
-  - As a result, "code and data" stayed near 0 and became negative after code unloading. Then `getUsage()` and `MemoryMXBean.getNonHeapMemoryUsage()` threw `IllegalArgumentException`.
-  - The accounted sizes are now stored per `CodeInfo` and updated before the code is installed.
+- **Size accounting:** with non-isolated runtime compilation (native GCs always compile this way, Serial with `-H:-SupportCompileInIsolates`), "code and data" stayed near 0 and became negative after code unloading, so `getUsage()` and `MemoryMXBean.getNonHeapMemoryUsage()` threw `IllegalArgumentException`. This is fixed upstream by GR-81002 (`RuntimeCodeInfoMemory.updateSizeCounters()`, the accounted sizes in `RuntimeCodeInfoAccess`).
 
 ## Not supported yet
 
@@ -53,12 +50,12 @@
 
 ## Tests
 
-- **`com.oracle.svm.test.jmx.GCMXBeanTest`** (substratevm) covers:
+- **`com.oracle.svm.test.junit.nativeimage.jmx.GCMXBeanTest`** (substratevm) covers:
   - bean layout, collection count and time, pool usage, peak and reset, and the last GC info;
   - the non-heap pools;
   - the consistency of the `MemoryMXBean` with the pools and with `Runtime`.
 
-  It runs in `battery/run_gc_unittests.sh`, and with runtime class loading via `TESTS=com.oracle.svm.test.jmx.GCMXBeanTest bash battery/run_crema_unittests.sh`.
+  It runs in `battery/run_gc_unittests.sh`, and with runtime class loading via `TESTS=com.oracle.svm.test.junit.nativeimage.jmx.GCMXBeanTest bash battery/run_crema_unittests.sh`.
 - **`com.oracle.truffle.sl.test.SLCodeCacheMXBeanTest`** (truffle, needs `--macro:truffle`) covers:
   - the code cache manager and pool layout;
   - pool growth when SL functions are compiled at run time, and shrinkage when the GC unloads the code;

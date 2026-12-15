@@ -26,14 +26,14 @@
 #
 # Compiles the run-time payload classes of the Crema metaspace tests (the Java sources in this
 # directory, which are not part of any mx project) and regenerates
-# com.oracle.svm.test/src/com/oracle/svm/test/crema/CremaPayloads.java, which embeds their class
+# com.oracle.svm.test.junit.nativeimage/src/com/oracle/svm/test/junit/nativeimage/crema/CremaPayloads.java, which embeds their class
 # files as byte arrays.
 #
 # Usage: JAVA_HOME=<jdk> bash regenerate.sh
 set -euo pipefail
 
 DIR=$(cd "$(dirname "$0")" && pwd)
-OUT=$DIR/../../com.oracle.svm.test/src/com/oracle/svm/test/crema/CremaPayloads.java
+OUT=$DIR/../../com.oracle.svm.test.junit.nativeimage/src/com/oracle/svm/test/junit/nativeimage/crema/CremaPayloads.java
 CLASSES=$(mktemp -d)
 trap 'rm -rf "$CLASSES"' EXIT
 
@@ -69,7 +69,7 @@ EOF
 {
     sed -n '/^\/\*$/,/^ \*\/$/p' "$DIR/Hello.java"
     cat <<EOF
-package com.oracle.svm.test.crema;
+package com.oracle.svm.test.junit.nativeimage.crema;
 
 /**
  * Class files of the classes that the Crema metaspace tests define at run time.

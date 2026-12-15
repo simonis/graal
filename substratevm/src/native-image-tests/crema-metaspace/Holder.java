@@ -29,13 +29,13 @@ import java.util.function.IntSupplier;
 
 /**
  * Defined at run time by the Crema metaspace tests in
- * {@code com.oracle.svm.test.crema.CremaMetaspaceTest}. Its static fields keep heap objects alive
+ * {@code com.oracle.svm.test.junit.nativeimage.crema.CremaMetaspaceTest}. Its static fields keep heap objects alive
  * that are only reachable through the class (i.e. through its DynamicHub in the metaspace), so the
  * GC must treat the metaspace as a root and update these references when it moves the objects.
  * <p>
  * This file is not compiled directly into the test image. It is included indirectly as the byte
  * array {@code CremaPayloads.HOLDER_CLASS} in
- * {@code src/com.oracle.svm.test/src/com/oracle/svm/test/crema/CremaPayloads.java}, which the
+ * {@code src/com.oracle.svm.test.junit.nativeimage/src/com/oracle/svm/test/junit/nativeimage/crema/CremaPayloads.java}, which the
  * tests write to a temporary class file at run time. After changing this file, regenerate that
  * byte array with {@code regenerate.sh} in this directory.
  * <p>

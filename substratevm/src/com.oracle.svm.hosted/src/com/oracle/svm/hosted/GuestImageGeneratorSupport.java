@@ -26,19 +26,24 @@ package com.oracle.svm.hosted;
 
 import java.lang.reflect.Method;
 import java.nio.ByteOrder;
+import java.util.Map;
 
 import org.graalvm.nativeimage.ImageSingletons;
 import org.graalvm.nativeimage.Platform;
 import org.graalvm.nativeimage.impl.AnnotationExtractor;
+import org.graalvm.nativeimage.impl.RuntimeClassInitializationSupport;
 
 import com.oracle.svm.core.GuestImageSingletonSupport;
 import com.oracle.svm.core.SubstrateTarget;
+import com.oracle.svm.core.config.ObjectLayoutCompilerSupport;
 import com.oracle.svm.core.layeredimagesingleton.LoadedLayeredImageSingletonInfo;
 import com.oracle.svm.core.util.UserError;
 import com.oracle.svm.guest.staging.ArgsSupport;
+import com.oracle.svm.guest.staging.core.heap.GCCauseSupport;
 import com.oracle.svm.guest.staging.IsolateArgumentParser;
 import com.oracle.svm.guest.staging.JavaMainSupport;
 import com.oracle.svm.guest.staging.config.SubstrateGuestTarget;
+import com.oracle.svm.hosted.classinitialization.ClassInitializationSupport;
 import com.oracle.svm.hosted.imagelayer.HostedImageLayerBuildingSupport;
 import com.oracle.svm.shared.ImageLayerBuildingSupportProvider;
 import com.oracle.svm.shared.config.ObjectLayout;
@@ -49,6 +54,7 @@ import com.oracle.svm.util.JVMCIReflectionUtil;
 
 import jdk.graal.compiler.vmaccess.InvocationException;
 import jdk.vm.ci.meta.JavaConstant;
+import jdk.vm.ci.meta.JavaKind;
 import jdk.vm.ci.meta.ResolvedJavaMethod;
 import jdk.vm.ci.meta.ResolvedJavaType;
 
@@ -124,6 +130,32 @@ final class GuestImageGeneratorSupport {
     }
 
     /**
+     * Installs the GCCause support singleton in the builder and guest registries. The manual
+     * registration can be removed when guest-staging types support automatic singleton
+     * registration (GR-76716).
+     */
+    static void installGCCauseSupport() {
+        if (ImageSingletons.lookup(LoadedLayeredImageSingletonInfo.class).handledDuringLoading(GCCauseSupport.class)) {
+            return;
+        }
+
+        GCCauseSupport support = new GCCauseSupport();
+        GCCauseSupport.install(support);
+
+        GuestAccess access = GuestAccess.get();
+        ResolvedJavaType supportType = access.lookupType(GCCauseSupport.class);
+        ResolvedJavaMethod ctor = JVMCIReflectionUtil.getDeclaredConstructor(supportType);
+        JavaConstant guestSupport;
+        try {
+            guestSupport = access.invoke(ctor, null);
+        } catch (InvocationException ex) {
+            throw VMError.shouldNotReachHere("Error creating GCCause support in the guest context", ex);
+        }
+        ResolvedJavaMethod install = access.lookupMethod(supportType, "install", GCCauseSupport.class);
+        access.invoke(install, null, guestSupport);
+    }
+
+    /**
      * Returns the guest type that should implement the {@link ArgsSupport} singleton for the target
      * platform.
      */
@@ -182,11 +214,27 @@ final class GuestImageGeneratorSupport {
         GuestImageSingletonSupport.add(key, hostProxy);
     }
 
+    /** Installs a guest host proxy backed by the builder's class-initialization policy. */
+    static void installClassInitializationSupport(ClassInitializationSupport builderSupport) {
+        GuestAccess access = GuestAccess.get();
+        ResolvedJavaType key = access.lookupType(RuntimeClassInitializationSupport.class);
+        /*
+         * Resolve the deprecated aliases eagerly instead of requiring the host proxy implementation
+         * to invoke default methods from a concealed guest interface package.
+         */
+        ResolvedJavaType stringType = access.elements.java_lang_String;
+        Map<ResolvedJavaMethod, String> methodNameMappings = Map.of(
+                        JVMCIReflectionUtil.getUniqueDeclaredMethod(key, "rerunInitialization", stringType, stringType), "initializeAtRunTime",
+                        JVMCIReflectionUtil.getUniqueDeclaredMethod(key, "rerunInitialization", access.elements.java_lang_Class, stringType), "initializeAtRunTime");
+        JavaConstant hostProxy = access.createHostProxy(builderSupport, key, methodNameMappings);
+        GuestImageSingletonSupport.add(key, hostProxy);
+    }
+
     /** Registers the guest-context annotation extractor. */
     static void registerAnnotationExtractor() {
         GuestAccess access = GuestAccess.get();
         ResolvedJavaType key = access.lookupType(AnnotationExtractor.class);
-        JavaConstant hostProxy = access.createHostProxy(new GuestAnnotationExtractorProxy(), key);
+        JavaConstant hostProxy = access.createHostProxy(new AnnotationExtractorProxyTarget(), key);
         GuestImageSingletonSupport.add(key, hostProxy);
     }
 
@@ -245,7 +293,7 @@ final class GuestImageGeneratorSupport {
                             JavaConstant.forInt(layout.getHubOffset()),
                             JavaConstant.forInt(layout.getFirstFieldOffset()),
                             JavaConstant.forInt(layout.getArrayLengthOffset()),
-                            JavaConstant.forInt(layout.getArrayBaseOffset(Byte.BYTES)),
+                            JavaConstant.forInt(ObjectLayoutCompilerSupport.getArrayBaseOffset(layout, JavaKind.Byte)),
                             JavaConstant.forInt(headerIdentityHashOffset),
                             guestIdentityHashMode,
                             JavaConstant.forInt(layout.getIdentityHashCodeNumBits()),

@@ -45,7 +45,7 @@ import com.oracle.graal.pointsto.meta.AnalysisType;
 import com.oracle.graal.pointsto.meta.AnalysisUniverse;
 import com.oracle.svm.core.classinitialization.TypeReachedProvider;
 import com.oracle.svm.core.graal.meta.SharedConstantReflectionProvider;
-import com.oracle.svm.core.hub.DynamicHub;
+import com.oracle.svm.guest.staging.core.hub.DynamicHub;
 import com.oracle.svm.hosted.SVMHost;
 import com.oracle.svm.hosted.classinitialization.ClassInitializationSupport;
 import com.oracle.svm.hosted.classinitialization.SimulateClassInitializerSupport;
@@ -146,7 +146,7 @@ public class AnalysisConstantReflectionProvider extends SharedConstantReflection
 
     @Override
     public MemoryAccessProvider getMemoryAccessProvider() {
-        return EmptyMemoryAccessProvider.SINGLETON;
+        return NonFoldingMemoryAccessProvider.SINGLETON;
     }
 
     @Override
@@ -390,7 +390,8 @@ public class AnalysisConstantReflectionProvider extends SharedConstantReflection
 
     @Override
     public JavaConstant asJavaClass(ResolvedJavaType type) {
-        return universe.getHeapScanner().createImageHeapConstant(getHostVM().dynamicHub(type), ObjectScanner.OtherReason.UNKNOWN);
+        JavaConstant hubConst = GuestAccess.get().getSnippetReflection().forObject(getHostVM().dynamicHub(type));
+        return universe.getHeapScanner().createImageHeapConstant(hubConst, ObjectScanner.OtherReason.UNKNOWN);
     }
 
     @Override
@@ -398,7 +399,7 @@ public class AnalysisConstantReflectionProvider extends SharedConstantReflection
         if (value == null) {
             return JavaConstant.NULL_POINTER;
         }
-        return universe.getHeapScanner().createImageHeapConstant(value, ObjectScanner.OtherReason.UNKNOWN);
+        return universe.getHeapScanner().createImageHeapConstant(GuestAccess.get().asGuestString(value), ObjectScanner.OtherReason.UNKNOWN);
     }
 
     @Override

@@ -43,6 +43,8 @@ import com.oracle.svm.core.annotate.KeepOriginal;
 import com.oracle.svm.core.annotate.RecomputeFieldValue;
 import com.oracle.svm.core.annotate.Substitute;
 import com.oracle.svm.core.annotate.TargetClass;
+import com.oracle.svm.core.annotate.TargetElement;
+import com.oracle.svm.core.jdk.OpenJDK;
 import com.oracle.svm.guest.staging.core.heap.UnknownClass;
 import com.oracle.svm.shared.util.VMError;
 import com.oracle.svm.shared.util.ReflectionUtil;
@@ -121,13 +123,15 @@ public final class Target_java_lang_ref_Reference<T> {
         this.queue = (queue == null) ? Target_java_lang_ref_ReferenceQueue.NULL_QUEUE : queue;
     }
 
+    @KeepOriginal
+    native T get();
+
     @Substitute
-    T get() {
-        // Route through ReferenceInternals.getReferent so that the read keeps the referent alive
-        // under concurrent-marking collectors (Shenandoah). This is a no-op for STW collectors such
-        // as the Serial GC, which inherit Heap.keepReferentAlive()'s default. SoftReference and
-        // WeakReference inherit this get(); PhantomReference overrides get() to return null.
-        return ReferenceInternals.getReferent(ReferenceInternals.uncast(this));
+    @TargetElement(onlyWith = OpenJDK.class)
+    @SuppressWarnings("unchecked")
+    private T get0() {
+        /* Use the regular referent field access so the selected GC's read barrier is applied. */
+        return (T) ReferenceInternals.getReferent(SubstrateUtil.cast(this, Reference.class));
     }
 
     @KeepOriginal

@@ -24,6 +24,7 @@
  */
 package com.oracle.svm.core.gc.shared;
 
+import com.oracle.svm.core.jdk.management.VMManagementBean;
 import java.lang.management.ManagementFactory;
 import java.lang.management.MemoryUsage;
 import java.util.Arrays;
@@ -51,7 +52,7 @@ import sun.management.Util;
  * substituted in {@link Target_com_sun_management_internal_GcInfoBuilder}. GC notifications are not
  * supported yet.
  */
-public final class NativeGCGarbageCollectorMXBean extends AbstractMXBean implements GarbageCollectorMXBean {
+public final class NativeGCGarbageCollectorMXBean extends AbstractMXBean implements GarbageCollectorMXBean, VMManagementBean {
     private final NativeGCMXBeanSupport support;
     private final int managerIndex;
     private final String name;

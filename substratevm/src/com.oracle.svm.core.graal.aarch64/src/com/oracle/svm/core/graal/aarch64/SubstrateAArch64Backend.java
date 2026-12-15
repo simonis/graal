@@ -589,6 +589,11 @@ public class SubstrateAArch64Backend extends SubstrateBackendWithAssembler<Subst
         }
 
         @Override
+        public void emitRawCopy(boolean disjoint, int elementByteSize, Value source, Value target, Value length, Enum<?> runtimeCheckedCPUFeature) {
+            append(AArch64RawMemCopyOp.create(disjoint, elementByteSize, this, source, target, length));
+        }
+
+        @Override
         public void emitStrategySwitch(SwitchStrategy strategy, AllocatableValue key, LabelRef[] keyTargets, LabelRef defaultTarget) {
             append(new SubstrateAArch64StrategySwitchOp(strategy, keyTargets, defaultTarget, key, AArch64LIRGenerator::toIntConditionFlag));
         }
@@ -706,7 +711,16 @@ public class SubstrateAArch64Backend extends SubstrateBackendWithAssembler<Subst
             var heapBase = ReservedRegisters.singleton().getHeapBaseRegister().asValue(wordKind);
             var heapBaseOffset = GOTAccess.getGOTEntryOffsetFromHeapRegister(pltGOTConfiguration.getMethodGOTEntry(callee));
             int wordBits = wordKind.getPlatformKind().getSizeInBytes() * Byte.SIZE;
-            Value gotEntryAddress = AArch64AddressValue.makeAddress(wordKind, wordBits, heapBase, heapBaseOffset);
+            Value gotEntryAddress;
+            if (AArch64AddressValue.canMakeImmediateAddress(wordBits, heapBaseOffset)) {
+                gotEntryAddress = AArch64AddressValue.makeAddress(wordKind, wordBits, heapBase, heapBaseOffset);
+            } else {
+                // GOT entries are addressed backwards from the GOT end, so large tables can exceed
+                // AArch64's immediate load range.
+                Value gotEntryOffset = emitConstant(wordKind, JavaConstant.forLong(heapBaseOffset));
+                Value gotEntryBase = getArithmetic().emitAdd(heapBase, gotEntryOffset, false);
+                gotEntryAddress = AArch64AddressValue.makeAddress(wordKind, wordBits, asAllocatable(gotEntryBase));
+            }
             return getArithmetic().emitLoad(wordKind, gotEntryAddress, null, MemoryOrderMode.PLAIN, MemoryExtendKind.DEFAULT);
         }
 
@@ -2061,7 +2075,8 @@ public class SubstrateAArch64Backend extends SubstrateBackendWithAssembler<Subst
 
     @Override
     public CompilationResult createJNITrampolineMethod(ResolvedJavaMethod method, CompilationIdentifier identifier,
-                    RegisterValue threadArg, int threadIsolateOffset, RegisterValue methodIdArg, int methodObjEntryPointOffset, CremaJNITrampolineData cremaData) {
+                    RegisterValue threadArg, int threadIsolateOffset, int threadCodeBaseOffset, RegisterValue methodIdArg, int methodObjEntryPointOffset,
+                    InterpreterJNITrampolineData interpreterData) {
 
         CompilationResult result = new CompilationResult(identifier);
         AArch64MacroAssembler asm = new SubstrateAArch64MacroAssembler(getTarget());
@@ -2069,14 +2084,14 @@ public class SubstrateAArch64Backend extends SubstrateBackendWithAssembler<Subst
         asm.setCodePatchingAnnotationConsumer(patchConsumerFactory.newConsumer(result));
         try (ScratchRegister scratch = asm.getScratchRegister()) {
             Register scratchRegister = scratch.getRegister();
-            if (cremaData != null) {
-                Label nonCremaMethodId = new Label();
-                // Negative method IDs encode CremaResolvedJavaMethod instances.
-                asm.tbz(methodIdArg.getRegister(), 63, nonCremaMethodId);
-                result.recordDataPatch(asm.position(), new ConstantReference(new SubstrateMethodPointerConstant(MethodRefSupport.createMethodPointer(cremaData.wrapperMethod()))));
+            if (interpreterData != null) {
+                Label nonInterpreterMethodId = new Label();
+                // Negative method IDs encode InterpreterResolvedJavaMethod instances.
+                asm.tbz(methodIdArg.getRegister(), 63, nonInterpreterMethodId);
+                result.recordDataPatch(asm.position(), new ConstantReference(new SubstrateMethodPointerConstant(MethodRefSupport.createMethodPointer(interpreterData.wrapperMethod()))));
                 asm.adrpAdd(scratchRegister);
                 asm.jmp(scratchRegister);
-                asm.bind(nonCremaMethodId);
+                asm.bind(nonInterpreterMethodId);
             }
             asm.ldr(64, scratchRegister, AArch64Address.createImmediateAddress(64, AddressingMode.IMMEDIATE_UNSIGNED_SCALED, threadArg.getRegister(), threadIsolateOffset));
             /*
@@ -2087,6 +2102,13 @@ public class SubstrateAArch64Backend extends SubstrateBackendWithAssembler<Subst
              */
             asm.add(64, scratchRegister, scratchRegister, methodIdArg.getRegister());
             asm.ldr(64, scratchRegister, AArch64Address.createImmediateAddress(64, AddressingMode.IMMEDIATE_UNSIGNED_SCALED, scratchRegister, methodObjEntryPointOffset));
+            if (threadCodeBaseOffset >= 0) {
+                try (ScratchRegister codeBaseScratch = asm.getScratchRegister()) {
+                    Register codeBaseRegister = codeBaseScratch.getRegister();
+                    asm.ldr(64, codeBaseRegister, AArch64Address.createImmediateAddress(64, AddressingMode.IMMEDIATE_UNSIGNED_SCALED, threadArg.getRegister(), threadCodeBaseOffset));
+                    asm.add(64, scratchRegister, scratchRegister, codeBaseRegister);
+                }
+            }
             asm.jmp(scratchRegister);
         }
         result.recordMark(asm.position(), PROLOGUE_DECD_RSP);

@@ -35,13 +35,14 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import org.graalvm.nativeimage.impl.ClassLoading;
 
-import com.oracle.svm.core.hub.DynamicHub;
+import com.oracle.svm.core.hub.DynamicHubUtils;
 import com.oracle.svm.core.hub.RuntimeClassLoading;
-import com.oracle.svm.core.hub.RuntimeClassLoading.ClassDefinitionInfo;
+import com.oracle.svm.guest.staging.hub.ClassDefinitionInfo;
 import com.oracle.svm.core.hub.crema.CremaSupport;
 import com.oracle.svm.core.hub.registry.SVMSymbols.SVMTypes;
 import com.oracle.svm.core.jdk.ModuleNative;
 import com.oracle.svm.core.jdk.Target_java_lang_ClassLoader;
+import com.oracle.svm.guest.staging.core.hub.DynamicHub;
 import com.oracle.svm.espresso.classfile.ClassfileParser;
 import com.oracle.svm.espresso.classfile.ClassfileStream;
 import com.oracle.svm.espresso.classfile.ParserException;
@@ -86,7 +87,6 @@ import jdk.vm.ci.meta.ResolvedJavaType;
  * {@linkplain UserDefinedClassRegistry all other class loaders}.
  */
 public abstract sealed class AbstractRuntimeClassRegistry extends AbstractClassRegistry permits BootClassRegistry, UserDefinedClassRegistry {
-    public static final Object UNINITIALIZED_DECLARING_CLASS_SENTINEL = new Object();
     private static final Unsafe UNSAFE = Unsafe.getUnsafe();
     private static final Class<?>[] EMPTY_CLASS_ARRAY = new Class<?>[0];
     private static final ClassLoader bootLoader;
@@ -349,14 +349,14 @@ public abstract sealed class AbstractRuntimeClassRegistry extends AbstractClassR
     private static void traceDefine(ClassDefinitionInfo info, ClassLoader loader, Class<?> clazz) {
         if (RuntimeClassLoading.Options.TraceClassLoading.getValue()) {
             DynamicHub hub = DynamicHub.fromClass(clazz);
-            ResolvedJavaType interpreterType = hub.getInterpreterType();
+            ResolvedJavaType interpreterType = DynamicHubUtils.getInterpreterType(hub);
             String className = interpreterType.toJavaName();
             String source = info.source;
             source = source == null ? "<unknown>" : source;
             Log.log().string(traceMessage(className, loader, source, "load")).newline();
         }
         if (RuntimeClassLoading.Options.LogClassLoadingCauseFor.getValue() != null) {
-            String className = DynamicHub.fromClass(clazz).getInterpreterType().toJavaName();
+            String className = DynamicHubUtils.getInterpreterType(DynamicHub.fromClass(clazz)).toJavaName();
             String pattern = RuntimeClassLoading.Options.LogClassLoadingCauseFor.getValue();
             if (pattern.equals("*") || className.contains(pattern)) {
                 Log.log().string("[class,load,cause] Java stack when loading ").string(className).newline();

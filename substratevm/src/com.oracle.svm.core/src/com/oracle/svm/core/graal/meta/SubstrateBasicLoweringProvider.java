@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2012, 2025, Oracle and/or its affiliates. All rights reserved.
+ * Copyright (c) 2012, 2026, Oracle and/or its affiliates. All rights reserved.
  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
  *
  * This code is free software; you can redistribute it and/or modify it
@@ -24,6 +24,9 @@
  */
 package com.oracle.svm.core.graal.meta;
 
+import static jdk.graal.compiler.vector.phases.NodeVectorizationPhase.Options.VectorizeAllocation;
+import static jdk.graal.compiler.vector.replacements.VectorIntrinsics.Options.Vectorization;
+
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Map;
@@ -35,6 +38,7 @@ import jdk.graal.compiler.core.common.memory.BarrierType;
 import com.oracle.svm.core.StaticFieldsSupport;
 import com.oracle.svm.core.SubstrateOptions;
 import com.oracle.svm.core.SubstrateTarget;
+import com.oracle.svm.guest.staging.core.hub.DynamicHub;
 import com.oracle.svm.shared.util.SubstrateUtil;
 import com.oracle.svm.shared.config.ObjectLayout;
 import com.oracle.svm.core.graal.nodes.FloatingWordCastNode;
@@ -45,10 +49,10 @@ import com.oracle.svm.core.graal.nodes.SubstrateNarrowOopStamp;
 import com.oracle.svm.core.graal.nodes.ThrowBytecodeExceptionNode;
 import com.oracle.svm.core.graal.snippets.NodeLoweringProvider;
 import com.oracle.svm.core.graal.word.SubstrateWordTypes;
-import com.oracle.svm.core.heap.Heap;
-import com.oracle.svm.core.heap.ObjectHeader;
+import com.oracle.svm.guest.staging.core.graal.meta.DynamicHubOffsets;
+import com.oracle.svm.guest.staging.core.heap.Heap;
+import com.oracle.svm.guest.staging.core.heap.ObjectHeader;
 import com.oracle.svm.core.heap.ReferenceAccess;
-import com.oracle.svm.core.hub.DynamicHub;
 import com.oracle.svm.core.identityhashcode.IdentityHashCodeSupport;
 import com.oracle.svm.jvmci.shared.meta.SharedField;
 import com.oracle.svm.core.snippets.SubstrateIsArraySnippets;
@@ -108,6 +112,7 @@ import jdk.graal.compiler.word.WordTypes;
 import jdk.vm.ci.code.CodeUtil;
 import jdk.vm.ci.code.TargetDescription;
 import jdk.vm.ci.meta.JavaConstant;
+import jdk.vm.ci.meta.JavaKind;
 import jdk.vm.ci.meta.MetaAccessProvider;
 import jdk.vm.ci.meta.ResolvedJavaField;
 
@@ -171,6 +176,14 @@ public abstract class SubstrateBasicLoweringProvider extends DefaultJavaLowering
         } else {
             super.lower(n, tool);
         }
+    }
+
+    @Override
+    public boolean supportsOptimizedFilling(OptionValues options) {
+        /* Vector fill loops increase code size at allocation sites, so enable them by default only at -O3. */
+        boolean vectorizeAllocation = VectorizeAllocation.hasBeenSet(options) ? VectorizeAllocation.getValue(options) : SubstrateOptions.isMaximumOptimizationLevel();
+        return SubstrateOptions.useLIRBackend() && !SubstrateOptions.useEconomyCompilerConfig() && Vectorization.getValue(options) && vectorizeAllocation &&
+                        vectorArchitecture != null && vectorArchitecture.getMaxVectorLength(StampFactory.forKind(JavaKind.Long)) > 1;
     }
 
     @Override
@@ -244,7 +257,7 @@ public abstract class SubstrateBasicLoweringProvider extends DefaultJavaLowering
              * are loading the hub from a constant we want to still fold it.
              */
             Stamp loadHubStamp = tool.getStampProvider().createHubStamp(((ObjectStamp) object.stamp(NodeView.DEFAULT)));
-            ValueNode synonym = LoadHubNode.findSynonym(object, loadHubStamp, tool.getMetaAccess(), tool.getConstantReflection());
+            ValueNode synonym = LoadHubNode.findSynonym(object, loadHubStamp, tool);
             if (synonym != null) {
                 return synonym;
             }
@@ -332,9 +345,5 @@ public abstract class SubstrateBasicLoweringProvider extends DefaultJavaLowering
     @Override
     protected ValueNode newCompressionNode(CompressionOp op, ValueNode value) {
         return new SubstrateCompressionNode(op, value, ReferenceAccess.singleton().getCompressEncoding());
-    }
-
-    public boolean targetingLLVM() {
-        return false;
     }
 }

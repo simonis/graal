@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2021, 2023, Oracle and/or its affiliates. All rights reserved.
+ * Copyright (c) 2021, 2026, Oracle and/or its affiliates. All rights reserved.
  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
  *
  * This code is free software; you can redistribute it and/or modify it
@@ -76,17 +76,19 @@ import com.oracle.svm.core.SubstrateOptions;
 import com.oracle.svm.core.encoder.SymbolEncoder;
 import com.oracle.svm.core.feature.InternalFeature;
 import com.oracle.svm.core.fieldvaluetransformer.JavaConstantWrapper;
-import com.oracle.svm.guest.staging.core.heap.UnknownObjectField;
-import com.oracle.svm.core.hub.DynamicHub;
 import com.oracle.svm.core.imagelayer.ImageLayerBuildingSupport;
 import com.oracle.svm.core.jdk.LayeredModuleSingleton;
 import com.oracle.svm.core.jdk.Resources;
 import com.oracle.svm.core.jdk.RuntimeClassLoaderValueSupport;
 import com.oracle.svm.core.jdk.RuntimeModuleSupport;
 import com.oracle.svm.core.util.HostedSubstrateUtil;
+import com.oracle.svm.guest.staging.core.heap.UnknownObjectField;
+import com.oracle.svm.guest.staging.option.RuntimeBootModuleLayerOptions;
+import com.oracle.svm.guest.staging.core.hub.DynamicHub;
 import com.oracle.svm.hosted.FeatureImpl.AfterAnalysisAccessImpl;
 import com.oracle.svm.hosted.FeatureImpl.AnalysisAccessBase;
 import com.oracle.svm.hosted.FeatureImpl.BeforeAnalysisAccessImpl;
+import com.oracle.svm.hosted.NativeImageClassLoaderSupport.AddExportsAndOpensAndReadsFormatValue;
 import com.oracle.svm.hosted.imagelayer.CrossLayerConstantRegistryFeature;
 import com.oracle.svm.hosted.reflect.proxy.ProxyRenamingSubstitutionProcessor;
 import com.oracle.svm.shared.BuildPhaseProvider;
@@ -104,6 +106,7 @@ import com.oracle.svm.util.OriginalClassProvider;
 import jdk.internal.loader.BuiltinClassLoader;
 import jdk.internal.loader.ClassLoaderValue;
 import jdk.internal.loader.ClassLoaders;
+import jdk.internal.misc.VM;
 import jdk.internal.module.DefaultRoots;
 import jdk.internal.module.ModuleBootstrap;
 import jdk.internal.module.ModuleLoaderMap;
@@ -414,6 +417,17 @@ public class ModuleLayerFeature implements InternalFeature {
         bootLayer = runtimeBootLayer;
         RuntimeClassLoaderValueSupport.instance().update(runtimeModuleLayers);
 
+        if (ImageLayerBuildingSupport.buildingApplicationLayer()) {
+            /*
+             * Shared-layer types are excluded from runtimeImageModules above. Their modules still
+             * need to acquire visibility changes made while building the application layer, such
+             * as opening a JDK package to an application module.
+             */
+            for (String moduleName : SharedLayerBootLayerModulesSingleton.singleton().getSharedBootLayerModules()) {
+                accessImpl.imageClassLoader.findModule(moduleName).ifPresent(runtimeImageNamedModules::add);
+            }
+        }
+
         /*
          * Ensure that runtime modules have the same relations (i.e., reads, opens and exports) as
          * the originals.
@@ -677,16 +691,23 @@ public class ModuleLayerFeature implements InternalFeature {
         unnamedModulePairs.put(moduleLayerFeatureUtils.everyoneModule, moduleLayerFeatureUtils.everyoneModule);
 
         try {
+            var builderExports = getBuilderPackageGrants(RuntimeBootModuleLayerOptions.ADD_EXPORTS_PROPERTY_PREFIX);
+            var builderOpens = getBuilderPackageGrants(RuntimeBootModuleLayerOptions.ADD_OPENS_PROPERTY_PREFIX);
             for (Map.Entry<Module, Module> e1 : namedModulePairs.entrySet()) {
                 Module hostedFrom = e1.getKey();
                 Module runtimeFrom = e1.getValue();
                 for (Map.Entry<Module, Module> e2 : namedModulePairs.entrySet()) {
-                    replicateVisibilityModification(accessImpl, applicationModules, hostedFrom, e2.getKey(), runtimeFrom, e2.getValue());
+                    replicateVisibilityModification(accessImpl, hostedFrom, e2.getKey(), runtimeFrom, e2.getValue(), builderExports, builderOpens);
                 }
                 for (Map.Entry<Module, Module> e2 : unnamedModulePairs.entrySet()) {
-                    replicateVisibilityModification(accessImpl, applicationModules, hostedFrom, e2.getKey(), runtimeFrom, e2.getValue());
+                    replicateVisibilityModification(accessImpl, hostedFrom, e2.getKey(), runtimeFrom, e2.getValue(), builderExports, builderOpens);
                 }
             }
+            // The runtime configuration supplies declared readability. Replay explicit image reads.
+            applyImageReadGrants(accessImpl, namedModulePairs, cl.classLoaderSupport.getImageReads());
+            // The same grant can appear in both the builder JVM and Native Image options.
+            applyImagePackageGrants(accessImpl, namedModulePairs, cl.classLoaderSupport.getImageOpens(), true);
+            applyImagePackageGrants(accessImpl, namedModulePairs, cl.classLoaderSupport.getImageExports(), false);
             for (Module runtimeFrom : namedModulePairs.values()) {
                 moduleLayerFeatureUtils.encodeFields(accessImpl, runtimeFrom);
             }
@@ -695,40 +716,108 @@ public class ModuleLayerFeature implements InternalFeature {
         }
     }
 
-    private void replicateVisibilityModification(AfterAnalysisAccessImpl accessImpl, List<Module> applicationModules, Module hostedFrom, Module hostedTo, Module runtimeFrom, Module runtimeTo)
+    private record ModulePair(Module source, Module target) {
+    }
+
+    private Map<ModulePair, Set<String>> getBuilderPackageGrants(String propertyPrefix) {
+        // ModuleBootstrap consumes these properties. The JVM keeps the startup values here.
+        Map<ModulePair, Set<String>> grants = new HashMap<>();
+        ModuleLayer builderLayer = ModuleLayer.boot();
+        for (int index = 0;; index++) {
+            String value = VM.getSavedProperty(propertyPrefix + index);
+            if (value == null) {
+                return grants;
+            }
+            int slash = value.indexOf('/');
+            int equals = value.indexOf('=');
+            Module source = builderLayer.findModule(value.substring(0, slash)).orElse(null);
+            if (source == null) {
+                continue;
+            }
+            String packageName = value.substring(slash + 1, equals);
+            for (String targetName : value.substring(equals + 1).split(",")) {
+                Module target = NativeImageClassLoaderSupport.ALL_UNNAMED.equals(targetName)
+                                ? moduleLayerFeatureUtils.allUnnamedModule
+                                : builderLayer.findModule(targetName).orElse(null);
+                if (target != null) {
+                    grants.computeIfAbsent(new ModulePair(source, target), _ -> new HashSet<>()).add(packageName);
+                }
+            }
+        }
+    }
+
+    private void applyImageReadGrants(AfterAnalysisAccessImpl accessImpl, Map<Module, Module> namedModules, List<AddExportsAndOpensAndReadsFormatValue> grants)
                     throws IllegalAccessException {
+        for (var grant : grants) {
+            Module source = namedModules.get(grant.module());
+            if (source == null) {
+                continue;
+            }
+            if (grant.allUnnamed()) {
+                moduleLayerFeatureUtils.addReads(accessImpl, source, moduleLayerFeatureUtils.allUnnamedModule);
+            }
+            for (Module hostedTarget : grant.targetModules()) {
+                Module target = namedModules.get(hostedTarget);
+                if (target != null && target != source) {
+                    moduleLayerFeatureUtils.addReads(accessImpl, source, target);
+                }
+            }
+        }
+    }
+
+    private void applyImagePackageGrants(AfterAnalysisAccessImpl accessImpl, Map<Module, Module> namedModules, List<AddExportsAndOpensAndReadsFormatValue> grants, boolean opens)
+                    throws IllegalAccessException {
+        for (var grant : grants) {
+            Module source = namedModules.get(grant.module());
+            if (source == null || !source.getPackages().contains(grant.packageName())) {
+                continue;
+            }
+            if (grant.targetModules().isEmpty()) {
+                applyImagePackageGrant(accessImpl, source, grant.packageName(), moduleLayerFeatureUtils.allUnnamedModule, opens);
+            } else {
+                for (Module hostedTarget : grant.targetModules()) {
+                    Module target = namedModules.get(hostedTarget);
+                    if (target != null && target != source) {
+                        applyImagePackageGrant(accessImpl, source, grant.packageName(), target, opens);
+                    }
+                }
+            }
+        }
+    }
+
+    private void applyImagePackageGrant(AfterAnalysisAccessImpl accessImpl, Module source, String packageName, Module target, boolean opens) throws IllegalAccessException {
+        if (opens) {
+            moduleLayerFeatureUtils.addOpens(accessImpl, source, packageName, target);
+        } else {
+            moduleLayerFeatureUtils.addExports(accessImpl, source, packageName, target);
+        }
+    }
+
+    private void replicateVisibilityModification(AfterAnalysisAccessImpl accessImpl, Module hostedFrom, Module hostedTo, Module runtimeFrom, Module runtimeTo,
+                    Map<ModulePair, Set<String>> builderExports, Map<ModulePair, Set<String>> builderOpens) throws IllegalAccessException {
         if (hostedTo == hostedFrom) {
             return;
         }
 
-        Module builderModule = ModuleLayerFeatureUtils.getBuilderModule();
-        assert builderModule != null;
-
-        if (ModuleLayerFeatureUtils.isModuleSynthetic(hostedFrom) || hostedFrom.canRead(hostedTo)) {
+        boolean synthetic = ModuleLayerFeatureUtils.isModuleSynthetic(hostedFrom);
+        if (synthetic) {
             moduleLayerFeatureUtils.addReads(accessImpl, runtimeFrom, runtimeTo);
-            if (hostedFrom == builderModule) {
-                for (Module appModule : applicationModules) {
-                    moduleLayerFeatureUtils.addReads(accessImpl, appModule, runtimeTo);
-                }
-            }
         }
 
+        Module builderTarget = !hostedTo.isNamed() && hostedTo != moduleLayerFeatureUtils.everyoneModule ? moduleLayerFeatureUtils.allUnnamedModule : hostedTo;
+        var builderPair = new ModulePair(hostedFrom, builderTarget);
+        Set<String> jvmExports = builderExports.getOrDefault(builderPair, Set.of());
+        Set<String> jvmOpens = builderOpens.getOrDefault(builderPair, Set.of());
+
+        // Preserve the original target. An open also makes isExported report true, so
+        // filter JVM-only opens from both queries.
         for (String pn : runtimeFrom.getPackages()) {
-            if (ModuleLayerFeatureUtils.isModuleSynthetic(hostedFrom) || hostedFrom.isOpen(pn, hostedTo)) {
+            boolean jvmOpen = jvmOpens.contains(pn);
+            if (synthetic || (!jvmOpen && hostedFrom.isOpen(pn, hostedTo))) {
                 moduleLayerFeatureUtils.addOpens(accessImpl, runtimeFrom, pn, runtimeTo);
-                if (hostedTo == builderModule) {
-                    for (Module appModule : applicationModules) {
-                        moduleLayerFeatureUtils.addOpens(accessImpl, runtimeFrom, pn, appModule);
-                    }
-                }
             }
-            if (ModuleLayerFeatureUtils.isModuleSynthetic(hostedFrom) || hostedFrom.isExported(pn, hostedTo)) {
+            if (synthetic || (!jvmOpen && !jvmExports.contains(pn) && hostedFrom.isExported(pn, hostedTo))) {
                 moduleLayerFeatureUtils.addExports(accessImpl, runtimeFrom, pn, runtimeTo);
-                if (hostedTo == builderModule) {
-                    for (Module appModule : applicationModules) {
-                        moduleLayerFeatureUtils.addExports(accessImpl, runtimeFrom, pn, appModule);
-                    }
-                }
             }
         }
     }
@@ -1006,10 +1095,6 @@ public class ModuleLayerFeature implements InternalFeature {
                             .map(p -> 1 + ModuleLayerFeatureUtils.distanceFromBootModuleLayer(p))
                             .max(Integer::compareTo)
                             .orElse(0);
-        }
-
-        public static Module getBuilderModule() {
-            return ModuleLayerFeature.class.getModule();
         }
 
         public static String getMainModuleName() {

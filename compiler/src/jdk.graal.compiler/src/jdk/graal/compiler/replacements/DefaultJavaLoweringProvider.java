@@ -158,6 +158,7 @@ import jdk.graal.compiler.nodes.memory.WriteNode;
 import jdk.graal.compiler.nodes.memory.address.AddressNode;
 import jdk.graal.compiler.nodes.memory.address.IndexAddressNode;
 import jdk.graal.compiler.nodes.memory.address.OffsetAddressNode;
+import jdk.graal.compiler.nodes.spi.CoreProviders;
 import jdk.graal.compiler.nodes.spi.LIRLowerable;
 import jdk.graal.compiler.nodes.spi.Lowerable;
 import jdk.graal.compiler.nodes.spi.LoweringProvider;
@@ -452,13 +453,16 @@ public abstract class DefaultJavaLoweringProvider implements LoweringProvider, V
         return graph.unique(new OffsetAddressNode(object, o));
     }
 
-    public AddressNode createFieldAddress(StructuredGraph graph, ValueNode object, ResolvedJavaField field) {
+    /** Creates a field address, using the compilation's selected offset for static fields. */
+    private AddressNode createFieldAddress(StructuredGraph graph, ValueNode object, ResolvedJavaField field, CoreProviders providers) {
         int offset = fieldOffset(field);
-        if (offset >= 0) {
-            return createOffsetAddress(graph, object, offset);
-        } else {
+        if (offset < 0) {
             throw GraalError.shouldNotReachHere("Field is missing: " + field.getDeclaringClass().toJavaName(true) + "." + field.getName());
         }
+        if (field.isStatic()) {
+            offset = providers.getMetaAccessExtensionProvider().getStaticFieldOffset(field, offset);
+        }
+        return createOffsetAddress(graph, object, offset);
     }
 
     public final JavaKind getStorageKind(ResolvedJavaField field) {
@@ -477,7 +481,7 @@ public abstract class DefaultJavaLoweringProvider implements LoweringProvider, V
         object = createNullCheckedValue(object, loadField, tool);
         Stamp loadStamp = loadStamp(loadField.stamp(NodeView.DEFAULT), getStorageKind(field));
 
-        AddressNode address = createFieldAddress(graph, object, field);
+        AddressNode address = createFieldAddress(graph, object, field, tool);
 
         BarrierType barrierType = barrierSet.fieldReadBarrierType(field, getStorageKind(field));
         ReadNode memoryRead = graph.add(new ReadNode(address, overrideFieldLocationIdentity(loadField.getLocationIdentity()),
@@ -493,7 +497,7 @@ public abstract class DefaultJavaLoweringProvider implements LoweringProvider, V
         ValueNode object = storeField.isStatic() ? staticFieldBase(graph, field, tool) : storeField.object();
         object = createNullCheckedValue(object, storeField, tool);
         ValueNode value = implicitStoreConvert(graph, getStorageKind(storeField.field()), storeField.value());
-        AddressNode address = createFieldAddress(graph, object, field);
+        AddressNode address = createFieldAddress(graph, object, field, tool);
 
         BarrierType barrierType = barrierSet.fieldWriteBarrierType(field, getStorageKind(field));
         WriteNode memoryWrite = graph.add(new WriteNode(address, overrideFieldLocationIdentity(storeField.getLocationIdentity()), value, barrierType, storeField.getMemoryOrder()));
@@ -689,7 +693,7 @@ public abstract class DefaultJavaLoweringProvider implements LoweringProvider, V
              * Special case: insufficient canonicalization was run since the last lowering, if we
              * are loading the hub from a constant we want to still fold it.
              */
-            ValueNode synonym = LoadHubNode.findSynonym(object, loadHubOrNullNode.stamp(NodeView.DEFAULT), tool.getMetaAccess(), tool.getConstantReflection());
+            ValueNode synonym = LoadHubNode.findSynonym(object, loadHubOrNullNode.stamp(NodeView.DEFAULT), tool);
             if (synonym != null) {
                 loadHubOrNullNode.replaceAtUsagesAndDelete(graph.addOrUnique(synonym));
                 return;
@@ -946,7 +950,7 @@ public abstract class DefaultJavaLoweringProvider implements LoweringProvider, V
          * INIT_MEMORY. This ensures that GC barrier assumptions aren't violated.
          */
         int[] emissionOrder = new int[virtualObjects.size()];
-        computeAllocationEmissionOrder(commit, emissionOrder);
+        computeAllocationEmissionOrder(commit, emissionOrder, valuePositions);
 
         List<AbstractNewObjectNode> recursiveLowerings = new ArrayList<>();
         ValueNode[] allocations = new ValueNode[virtualObjects.size()];
@@ -1059,7 +1063,7 @@ public abstract class DefaultJavaLoweringProvider implements LoweringProvider, V
                         if (virtual instanceof VirtualInstanceNode virtualInstance) {
                             ResolvedJavaField field = virtualInstance.field(i);
                             if (fieldOffset(field) >= 0) {
-                                address = createFieldAddress(graph, newObject, field);
+                                address = createOffsetAddress(graph, newObject, fieldOffset(field));
                                 barrierType = barrierSet.fieldWriteBarrierType(field, getStorageKind(field));
                             }
                         } else {
@@ -1079,7 +1083,7 @@ public abstract class DefaultJavaLoweringProvider implements LoweringProvider, V
         }
     }
 
-    private static void computeAllocationEmissionOrder(CommitAllocationNode commit, int[] order) {
+    private static void computeAllocationEmissionOrder(CommitAllocationNode commit, int[] order, int[] valuePositions) {
         int size = commit.getVirtualObjects().size();
         boolean[] complete = new boolean[size];
         int cur = 0;
@@ -1091,13 +1095,13 @@ public abstract class DefaultJavaLoweringProvider implements LoweringProvider, V
         boolean progress = true;
         while (progress) {
             progress = false;
-            int valuePos = 0;
             for (int objIndex = 0; objIndex < size; objIndex++) {
                 if (complete[objIndex]) {
                     continue;
                 }
                 VirtualObjectNode virtual = commit.getVirtualObjects().get(objIndex);
                 int entryCount = virtual.entryCount();
+                int valuePos = valuePositions[objIndex];
 
                 boolean allValuesAvailable = true;
                 for (int i = 0; i < entryCount; i++) {

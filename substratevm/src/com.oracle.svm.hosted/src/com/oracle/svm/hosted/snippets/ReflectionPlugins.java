@@ -46,9 +46,7 @@ import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import org.graalvm.collections.EconomicSet;
-import org.graalvm.nativeimage.ImageSingletons;
 import org.graalvm.nativeimage.hosted.RuntimeReflection;
-import org.graalvm.nativeimage.impl.RuntimeClassInitializationSupport;
 
 import com.oracle.graal.pointsto.ObjectScanner.OtherReason;
 import com.oracle.graal.pointsto.heap.ImageHeapConstant;
@@ -136,7 +134,7 @@ public final class ReflectionPlugins {
         this.aUniverse = aUniverse;
         this.reason = reason;
 
-        this.classInitializationSupport = (ClassInitializationSupport) ImageSingletons.lookup(RuntimeClassInitializationSupport.class);
+        this.classInitializationSupport = ClassInitializationSupport.singleton();
 
         this.inferenceLog = DynamicAccessInferenceLog.singletonOrNull();
 
@@ -279,7 +277,7 @@ public final class ReflectionPlugins {
                 /* VarHandles.makeFieldHandle() triggers init of receiver class (JDK-8291065). */
                 Object classArg = args[0];
                 if (classArg instanceof Class<?>) {
-                    if (!classInitializationSupport.maybeInitializeAtBuildTime((Class<?>) classArg)) {
+                    if (!classInitializationSupport.maybeInitializeAtBuildTime(GuestAccess.get().lookupType((Class<?>) classArg))) {
                         /* Skip the folding and register the field for run time reflection. */
                         if (reason.duringAnalysis()) {
                             Field field = ReflectionUtil.lookupField(true, (Class<?>) args[0], (String) args[1]);
@@ -303,7 +301,7 @@ public final class ReflectionPlugins {
             Object fieldArg = args[0];
             if (fieldArg instanceof Field) {
                 Field field = (Field) fieldArg;
-                if (isStatic(field) && !classInitializationSupport.maybeInitializeAtBuildTime(field.getDeclaringClass())) {
+                if (isStatic(field) && !classInitializationSupport.maybeInitializeAtBuildTime(GuestAccess.get().lookupType(field.getDeclaringClass()))) {
                     /* Skip the folding and register the field for run time reflection. */
                     if (reason.duringAnalysis()) {
                         RuntimeReflection.register(field);
@@ -502,7 +500,7 @@ public final class ReflectionPlugins {
         }
 
         ClassLoader loader;
-        if (reason == ParsingReason.AutomaticUnsafeTransformation || reason == ParsingReason.EarlyClassInitializerAnalysis) {
+        if (reason == ParsingReason.AutomaticUnsafeTransformation) {
             /*
              * We are getting called before analysis, DynamicHubs are not available at this point.
              * This is acceptable because those graphs will not be used by the analysis later.
@@ -752,7 +750,7 @@ public final class ReflectionPlugins {
      */
     @SuppressWarnings("unchecked")
     private <T> T getIntrinsic(T element) {
-        if (reason == ParsingReason.AutomaticUnsafeTransformation || reason == ParsingReason.EarlyClassInitializerAnalysis) {
+        if (reason == ParsingReason.AutomaticUnsafeTransformation) {
             /* We are analyzing the static initializers and should always intrinsify. */
             return element;
         }
@@ -774,7 +772,7 @@ public final class ReflectionPlugins {
      * Same as {@link #getIntrinsic}, but returns a {@link JavaConstant}.
      */
     private JavaConstant getIntrinsicConstant(GraphBuilderContext context, Object element) {
-        if (reason == ParsingReason.AutomaticUnsafeTransformation || reason == ParsingReason.EarlyClassInitializerAnalysis) {
+        if (reason == ParsingReason.AutomaticUnsafeTransformation) {
             /* We are analyzing the static initializers and should always intrinsify. */
             return context.getSnippetReflection().forObject(element);
         }

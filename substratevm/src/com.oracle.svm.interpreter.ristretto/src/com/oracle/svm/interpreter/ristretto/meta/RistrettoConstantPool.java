@@ -27,9 +27,10 @@ package com.oracle.svm.interpreter.ristretto.meta;
 import java.lang.invoke.MethodHandle;
 import java.util.List;
 
-import com.oracle.svm.core.hub.DynamicHub;
+import com.oracle.svm.core.hub.DynamicHubUtils;
 import com.oracle.svm.core.hub.registry.SymbolsSupport;
 import com.oracle.svm.core.meta.SubstrateObjectConstant;
+import com.oracle.svm.guest.staging.core.hub.DynamicHub;
 import com.oracle.svm.interpreter.CallSiteLink;
 import com.oracle.svm.interpreter.CremaLinkResolver;
 import com.oracle.svm.interpreter.CremaRuntimeAccess;
@@ -138,7 +139,7 @@ public final class RistrettoConstantPool implements ConstantPool {
                 String name = interpreterConstantPool.invokeDynamicName(indyCpi).toString();
                 Signature signature = new RistrettoUnresolvedSignature(CremaMethodAccess.toJVMCI(interpreterConstantPool.invokeDynamicSignature(indyCpi),
                                 SymbolsSupport.getTypes()));
-                JavaType holder = RistrettoType.getOrCreate((InterpreterResolvedJavaType) DynamicHub.fromClass(MethodHandle.class).getInterpreterType());
+                JavaType holder = RistrettoType.getOrCreate((InterpreterResolvedJavaType) DynamicHubUtils.getInterpreterType(DynamicHub.fromClass(MethodHandle.class)));
                 return new UnresolvedJavaMethod(name, signature, holder);
             }
             return res;
@@ -281,8 +282,23 @@ public final class RistrettoConstantPool implements ConstantPool {
     }
 
     @Override
-    public Signature lookupSignature(int cpi) {
-        return interpreterConstantPool.lookupSignature(cpi);
+    public String lookupName(int rawIndex, int opcode) {
+        return interpreterConstantPool.lookupName(rawIndex, opcode);
+    }
+
+    @Override
+    public Signature lookupSignature(int cpi, int opcode) {
+        return interpreterConstantPool.lookupSignature(cpi, opcode);
+    }
+
+    @Override
+    public int lookupMethodHandleReferenceKind(int cpi) {
+        return interpreterConstantPool.lookupMethodHandleReferenceKind(cpi);
+    }
+
+    @Override
+    public int lookupMethodHandleReferenceIndex(int cpi) {
+        return interpreterConstantPool.lookupMethodHandleReferenceIndex(cpi);
     }
 
     @Override
@@ -327,6 +343,16 @@ public final class RistrettoConstantPool implements ConstantPool {
             return appendix == null ? null : SubstrateObjectConstant.forObject(appendix);
         }
         return null;
+    }
+
+    @Override
+    public int decodeIndex(int rawIndex, int opcode) {
+        return interpreterConstantPool.decodeIndex(rawIndex, opcode);
+    }
+
+    @Override
+    public Tag getTag(int cpi) {
+        return interpreterConstantPool.getTag(cpi);
     }
 
     /**

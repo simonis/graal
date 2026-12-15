@@ -68,8 +68,8 @@ import com.oracle.svm.core.fieldvaluetransformer.ConstantValueFieldValueTransfor
 import com.oracle.svm.core.fieldvaluetransformer.FieldOffsetFieldValueTransformer;
 import com.oracle.svm.core.fieldvaluetransformer.NewInstanceOfFixedClassFieldValueTransformer;
 import com.oracle.svm.core.fieldvaluetransformer.StaticFieldBaseFieldValueTransformer;
-import com.oracle.svm.core.hub.DynamicHub;
 import com.oracle.svm.core.util.UserError;
+import com.oracle.svm.guest.staging.core.hub.DynamicHub;
 import com.oracle.svm.hosted.ImageClassLoader;
 import com.oracle.svm.hosted.NativeImageOptions;
 import com.oracle.svm.hosted.SVMHost;
@@ -448,7 +448,7 @@ public class AnnotationSubstitutionProcessor extends SubstitutionProcessor {
          * The annotatedClass is never used directly, i.e., never wrapped in an AnalysisType. So we
          * need to ensure manually here that its static initializer runs.
          */
-        classInitializationSupport.forceInitializeHosted(annotatedType, "substitutions are always initialized", false);
+        classInitializationSupport.forceInitializeAtBuildTime(annotatedType, "substitutions are always initialized", false);
 
         AnnotationValue deleteAnnotation = lookupAnnotation(annotatedType, Delete.class);
         AnnotationValue substituteAnnotation = lookupAnnotation(annotatedType, Substitute.class);
@@ -1079,7 +1079,7 @@ public class AnnotationSubstitutionProcessor extends SubstitutionProcessor {
             kind = recomputeAnnotation.kind();
             targetName = recomputeAnnotation.name();
             isFinal = recomputeAnnotation.isFinal();
-            guarantee(!isFinal || (kind != RecomputeFieldValue.Kind.FieldOffset && kind != RecomputeFieldValue.Kind.TranslateFieldOffset && kind != RecomputeFieldValue.Kind.AtomicFieldUpdaterOffset),
+            guarantee(!isFinal || (kind != RecomputeFieldValue.Kind.FieldOffset && kind != RecomputeFieldValue.Kind.TranslateFieldOffset),
                             "@%s with %s can never be final during analysis: unset isFinal in the annotation on %s",
                             RecomputeFieldValue.class.getSimpleName(), kind, annotated);
             if (!recomputeAnnotation.declClass().equals(guestAccess.lookupType(RecomputeFieldValue.class))) {
@@ -1120,7 +1120,13 @@ public class AnnotationSubstitutionProcessor extends SubstitutionProcessor {
                 new ArrayIndexScaleFieldValueTransformer(targetType, original.getType().getJavaKind());
             case ArrayIndexShift ->
                 new ArrayIndexShiftFieldValueTransformer(targetType, original.getType().getJavaKind());
-            case AtomicFieldUpdaterOffset -> new AtomicFieldUpdaterOffsetFieldValueTransformer(original);
+            case AtomicFieldUpdaterOffset -> {
+                /* The transformer supplies the image offset once the hosted universe is built. */
+                guarantee(!isFinal || original.isFinal(),
+                                "@%s with %s and isFinal = true requires a final original field: %s",
+                                RecomputeFieldValue.class.getSimpleName(), kind, original);
+                yield new AtomicFieldUpdaterOffsetFieldValueTransformer(original);
+            }
             case TranslateFieldOffset -> new TranslateFieldOffsetFieldValueTransformer(original, targetType);
             case Custom -> {
                 if (guestAccess.lookupType(JVMCIFieldValueTransformer.class).isAssignableFrom(targetType)) {

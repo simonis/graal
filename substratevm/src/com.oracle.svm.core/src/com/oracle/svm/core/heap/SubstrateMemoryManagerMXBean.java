@@ -24,6 +24,7 @@
  */
 package com.oracle.svm.core.heap;
 
+import com.oracle.svm.core.jdk.management.VMManagementBean;
 import java.lang.management.ManagementFactory;
 import java.lang.management.MemoryManagerMXBean;
 import java.util.Arrays;
@@ -39,7 +40,7 @@ import sun.management.Util;
  * A memory manager that manages memory pools which are never collected, e.g., the image heap and
  * the metaspace pools.
  */
-public final class SubstrateMemoryManagerMXBean extends AbstractMXBean implements MemoryManagerMXBean {
+public final class SubstrateMemoryManagerMXBean extends AbstractMXBean implements MemoryManagerMXBean, VMManagementBean {
     public static final String IMAGE_HEAP_MANAGER = "image heap manager";
     public static final String METASPACE_MANAGER = "metaspace manager";
     public static final String METASPACE_POOL = "metaspace";

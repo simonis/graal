@@ -41,7 +41,7 @@ import com.oracle.svm.core.gc.shenandoah.ShenandoahPerfData.ShenandoahSpacePerfD
 import com.oracle.svm.core.gc.shenandoah.ShenandoahPerfData.ShenandoahTLABPerfData;
 import com.oracle.svm.core.heap.StoredContinuation;
 import com.oracle.svm.core.heap.Target_java_lang_ref_Reference;
-import com.oracle.svm.core.hub.DynamicHub;
+import com.oracle.svm.guest.staging.core.hub.DynamicHub;
 import com.oracle.svm.core.jvmstat.PerfLong;
 import com.oracle.svm.core.jvmstat.PerfStringVariable;
 import com.oracle.svm.core.thread.PlatformThreads;
@@ -70,7 +70,8 @@ public class ShenandoahAccessedFields {
                                     new InstanceField("hubType", FieldAccessKind.READ),
                                     new InstanceField("referenceType", FieldAccessKind.READ),
                                     new InstanceField("layoutEncoding", FieldAccessKind.READ),
-                                    new InstanceField("componentType", FieldAccessKind.READ),
+                                    new InstanceField("arrayDimensions", FieldAccessKind.READ, OPEN_TYPE_WORLD_HUB_LAYOUT),
+                                    new InstanceField("arrayElementalType", FieldAccessKind.READ, OPEN_TYPE_WORLD_HUB_LAYOUT),
                                     new InstanceField("referenceMapCompressedOffset", FieldAccessKind.READ),
                                     new InstanceField("typeCheckStart", FieldAccessKind.READ, CLOSED_TYPE_WORLD_HUB_LAYOUT),
                                     new InstanceField("typeCheckRange", FieldAccessKind.READ, CLOSED_TYPE_WORLD_HUB_LAYOUT),

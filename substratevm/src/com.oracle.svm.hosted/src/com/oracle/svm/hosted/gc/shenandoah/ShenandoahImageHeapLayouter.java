@@ -207,4 +207,11 @@ public class ShenandoahImageHeapLayouter implements ImageHeapLayouter {
     public void writeMetadata(ByteBuffer imageHeapBytes, long imageHeapOffsetInBuffer) {
         // nothing to do
     }
+
+    @Override
+    public void releaseObjectReferences() {
+        for (ShenandoahImageHeapPartition partition : partitions) {
+            partition.releaseObjectReferences();
+        }
+    }
 }

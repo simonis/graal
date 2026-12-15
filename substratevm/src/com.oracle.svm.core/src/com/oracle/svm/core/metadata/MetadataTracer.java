@@ -312,7 +312,8 @@ public final class MetadataTracer {
     }
 
     private static boolean isInternal(String typeName) {
-        return typeName.startsWith("com.oracle.svm.core");
+        // The guest package prefix also covers com.oracle.svm.guest.staging.
+        return typeName.startsWith("com.oracle.svm.core") || typeName.startsWith("com.oracle.svm.guest.") || typeName.startsWith("com.oracle.svm.shared.");
     }
 
     /**
@@ -327,6 +328,22 @@ public final class MetadataTracer {
      */
     public void traceJNIType(Class<?> clazz) {
         traceJNITypeImpl(ConfigurationTypeDescriptor.fromClass(clazz));
+    }
+
+    /**
+     * Marks the given field and its declaring type as accessible from JNI.
+     */
+    public void traceJNIFieldAccess(Class<?> declaringClass, String fieldName) {
+        traceJNIType(declaringClass);
+        traceFieldAccess(declaringClass, fieldName, ConfigurationMemberInfo.ConfigurationMemberDeclaration.DECLARED);
+    }
+
+    /**
+     * Marks the given method and its declaring type as accessible from JNI.
+     */
+    public void traceJNIMethodAccess(Class<?> declaringClass, String methodName, String signature) {
+        traceJNIType(declaringClass);
+        traceMethodAccess(declaringClass, methodName, signature, ConfigurationMemberInfo.ConfigurationMemberDeclaration.DECLARED);
     }
 
     private void traceJNITypeImpl(ConfigurationTypeDescriptor typeDescriptor) {

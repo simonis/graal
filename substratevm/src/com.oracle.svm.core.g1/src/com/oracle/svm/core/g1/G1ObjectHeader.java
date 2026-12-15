@@ -35,9 +35,8 @@ import org.graalvm.word.impl.Word;
 
 import com.oracle.svm.core.SubstrateOptions;
 import com.oracle.svm.shared.config.ObjectLayout;
-import com.oracle.svm.core.heap.ObjectHeader;
-import com.oracle.svm.core.hub.DynamicHub;
-import com.oracle.svm.core.image.ImageHeapObject;
+import com.oracle.svm.guest.staging.core.heap.ObjectHeader;
+import com.oracle.svm.guest.staging.core.hub.DynamicHub;
 import com.oracle.svm.guest.staging.core.graal.KnownIntrinsics;
 import com.oracle.svm.shared.AlwaysInline;
 import com.oracle.svm.shared.Uninterruptible;
@@ -130,7 +129,7 @@ public class G1ObjectHeader extends ObjectHeader {
     }
 
     @Override
-    public long encodeHubPointerForImageHeap(ImageHeapObject obj, long hubOffsetFromHeapBase) {
+    public long encodeHubPointerForImageHeap(Object obj, long hubOffsetFromHeapBase) {
         assert isInHubAddressSpace(hubOffsetFromHeapBase) : hubOffsetFromHeapBase;
 
         if (SubstrateOptions.useCompressedReferences()) {

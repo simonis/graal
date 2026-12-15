@@ -27,6 +27,7 @@ package com.oracle.svm.hosted;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -43,6 +44,7 @@ import com.oracle.graal.pointsto.meta.AnalysisField;
 import com.oracle.graal.pointsto.meta.AnalysisMetaAccessExtensionProvider;
 import com.oracle.graal.pointsto.meta.AnalysisType;
 import com.oracle.graal.pointsto.meta.AnalysisUniverse;
+import com.oracle.graal.pointsto.meta.HostedProviders;
 import com.oracle.graal.pointsto.meta.PointsToAnalysisMethod;
 import com.oracle.graal.pointsto.results.StrengthenGraphs;
 import com.oracle.objectfile.ObjectFile;
@@ -54,13 +56,13 @@ import com.oracle.svm.shared.config.ObjectLayout.IdentityHashMode;
 import com.oracle.svm.core.config.ObjectLayoutCompilerSupport;
 import com.oracle.svm.core.graal.code.SubstrateMetaAccessExtensionProvider;
 import com.oracle.svm.core.graal.meta.RuntimeConfiguration;
-import com.oracle.svm.core.hub.DynamicHub;
 import com.oracle.svm.core.imagelayer.ImageLayerBuildingSupport;
 import com.oracle.svm.core.monitor.MultiThreadedMonitorSupport;
 import com.oracle.svm.hosted.analysis.Inflation;
 import com.oracle.svm.hosted.analysis.flow.SVMMethodTypeFlowBuilder;
 import com.oracle.svm.hosted.classinitialization.ClassInitializationSupport;
 import com.oracle.svm.hosted.code.CompileQueue;
+import com.oracle.svm.hosted.code.SnippetCompilationPolicy;
 import com.oracle.svm.hosted.config.DynamicHubLayout;
 import com.oracle.svm.hosted.config.HybridLayout;
 import com.oracle.svm.hosted.image.LIRNativeImageCodeCache;
@@ -72,15 +74,20 @@ import com.oracle.svm.hosted.imagelayer.SVMImageLayerSnapshotUtil;
 import com.oracle.svm.hosted.meta.HostedField;
 import com.oracle.svm.hosted.meta.HostedInstanceClass;
 import com.oracle.svm.hosted.meta.HostedMetaAccess;
+import com.oracle.svm.hosted.meta.HostedMetaAccessExtensionProvider;
+import com.oracle.svm.hosted.meta.HostedMethod;
 import com.oracle.svm.hosted.meta.HostedType;
 import com.oracle.svm.hosted.meta.HostedUniverse;
 import com.oracle.svm.hosted.substitute.AnnotationSubstitutionProcessor;
+import com.oracle.svm.shared.option.HostedOptionValues;
 import com.oracle.svm.shared.singletons.traits.BuiltinTraits.BuildtimeAccessOnly;
 import com.oracle.svm.shared.singletons.traits.BuiltinTraits.NoLayeredCallbacks;
 import com.oracle.svm.shared.singletons.traits.SingletonTraits;
-import com.oracle.svm.shared.util.ReflectionUtil;
+import com.oracle.svm.shared.util.VMError;
 import com.oracle.svm.util.GuestAnnotationAccess;
+import com.oracle.svm.util.JVMCIReflectionUtil;
 
+import jdk.graal.compiler.code.CompilationResult;
 import jdk.graal.compiler.core.common.CompressEncoding;
 import jdk.graal.compiler.core.common.spi.MetaAccessExtensionProvider;
 import jdk.graal.compiler.debug.DebugContext;
@@ -92,6 +99,14 @@ import jdk.vm.ci.meta.ResolvedJavaField;
 
 @SingletonTraits(access = BuildtimeAccessOnly.class, layeredCallbacks = NoLayeredCallbacks.class)
 public class HostedConfiguration {
+
+    /**
+     * Per-image default policy, using standard providers and folding behavior. Its template registry is
+     * shared with additional policies; provider sets, encodings and specialized-template caches are
+     * specific to this image.
+     */
+    private final SnippetCompilationPolicy defaultSnippetCompilationPolicy = new SnippetCompilationPolicy();
+    private List<SnippetCompilationPolicy> snippetCompilationPolicies;
 
     public HostedConfiguration() {
     }
@@ -217,14 +232,15 @@ public class HostedConfiguration {
     }
 
     private static DynamicHubLayout createDynamicHubLayout(HostedMetaAccess hMetaAccess) {
-        var dynamicHubType = hMetaAccess.lookupJavaType(Class.class);
+        HostedType hDynamicHubType = hMetaAccess.lookupJavaType(Class.class);
+        AnalysisType aDynamicHubType = hDynamicHubType.getWrapped();
 
         ObjectLayout layout = ObjectLayout.singleton();
-        var vtableField = hMetaAccess.lookupJavaField(ReflectionUtil.lookupField(DynamicHub.class, "vtable"));
+        HostedField vtableField = lookupHubField(hMetaAccess, aDynamicHubType, "vtable");
         JavaKind vTableSlotStorageKind = vtableField.getType().getComponentType().getStorageKind();
         int vTableSlotSize = ObjectLayoutCompilerSupport.sizeInBytes(layout, vTableSlotStorageKind);
 
-        var closedTypeWorldTypeCheckSlotsField = hMetaAccess.lookupJavaField(ReflectionUtil.lookupField(DynamicHub.class, "closedTypeWorldTypeCheckSlots"));
+        HostedField closedTypeWorldTypeCheckSlotsField = lookupHubField(hMetaAccess, aDynamicHubType, "closedTypeWorldTypeCheckSlots");
         int closedTypeWorldTypeCheckSlotsOffset;
         int closedTypeWorldTypeCheckSlotSize;
 
@@ -236,12 +252,12 @@ public class HostedConfiguration {
             ignoredFields = Set.of(
                             closedTypeWorldTypeCheckSlotsField,
                             vtableField,
-                            hMetaAccess.lookupJavaField(ReflectionUtil.lookupField(DynamicHub.class, "typeIDDepth")),
-                            hMetaAccess.lookupJavaField(ReflectionUtil.lookupField(DynamicHub.class, "numClassTypes")),
-                            hMetaAccess.lookupJavaField(ReflectionUtil.lookupField(DynamicHub.class, "numIterableInterfaceTypes")),
-                            hMetaAccess.lookupJavaField(ReflectionUtil.lookupField(DynamicHub.class, "openTypeWorldTypeCheckSlots")),
-                            hMetaAccess.lookupJavaField(ReflectionUtil.lookupField(DynamicHub.class, "openTypeWorldInterfaceHashParam")),
-                            hMetaAccess.lookupJavaField(ReflectionUtil.lookupField(DynamicHub.class, "openTypeWorldInterfaceHashTable")));
+                            lookupHubField(hMetaAccess, aDynamicHubType, "typeIDDepth"),
+                            lookupHubField(hMetaAccess, aDynamicHubType, "numClassTypes"),
+                            lookupHubField(hMetaAccess, aDynamicHubType, "numIterableInterfaceTypes"),
+                            lookupHubField(hMetaAccess, aDynamicHubType, "openTypeWorldTypeCheckSlots"),
+                            lookupHubField(hMetaAccess, aDynamicHubType, "openTypeWorldInterfaceHashParam"),
+                            lookupHubField(hMetaAccess, aDynamicHubType, "openTypeWorldInterfaceHashTable"));
         } else {
             closedTypeWorldTypeCheckSlotsOffset = -1;
             closedTypeWorldTypeCheckSlotSize = -1;
@@ -249,14 +265,22 @@ public class HostedConfiguration {
             ignoredFields = Set.of(
                             closedTypeWorldTypeCheckSlotsField,
                             vtableField,
-                            hMetaAccess.lookupJavaField(ReflectionUtil.lookupField(DynamicHub.class, "typeCheckStart")),
-                            hMetaAccess.lookupJavaField(ReflectionUtil.lookupField(DynamicHub.class, "typeCheckRange")),
-                            hMetaAccess.lookupJavaField(ReflectionUtil.lookupField(DynamicHub.class, "typeCheckSlot")));
+                            lookupHubField(hMetaAccess, aDynamicHubType, "typeCheckStart"),
+                            lookupHubField(hMetaAccess, aDynamicHubType, "typeCheckRange"),
+                            lookupHubField(hMetaAccess, aDynamicHubType, "typeCheckSlot"));
 
         }
-        return new DynamicHubLayout(layout, dynamicHubType, closedTypeWorldTypeCheckSlotsField, closedTypeWorldTypeCheckSlotsOffset, closedTypeWorldTypeCheckSlotSize, vtableField,
+        return new DynamicHubLayout(layout, hDynamicHubType, closedTypeWorldTypeCheckSlotsField, closedTypeWorldTypeCheckSlotsOffset, closedTypeWorldTypeCheckSlotSize, vtableField,
                         vTableSlotStorageKind,
                         vTableSlotSize, ignoredFields);
+    }
+
+    private static HostedField lookupHubField(HostedMetaAccess hMetaAccess, AnalysisType aDynamicHubType, String name) {
+        /*
+         * Hub layout is initialized before the hosted type's field arrays are populated. Find the
+         * field on the analysis type, then retrieve its already-created hosted counterpart.
+         */
+        return hMetaAccess.getUniverse().lookup(JVMCIReflectionUtil.getUniqueDeclaredField(aDynamicHubType, name));
     }
 
     public static boolean isArrayLikeLayout(HostedType clazz) {
@@ -282,11 +306,118 @@ public class HostedConfiguration {
     }
 
     /**
+     * Handles source mappings after a successful normal compile task, including fallback results.
+     * Preserves derived data and releases the originals unless a later phase needs them. Not called
+     * for caller-owned {@link CompileQueue#compileAdditionalMethod} results.
+     */
+    public final void handleSourceMappingsAfterCompilation(HostedMethod method, CompilationResult result) {
+        if (!requiresSourceMappingsAfterCompilation()) {
+            preserveSourceMappingData(method, result);
+            result.clearSourceMappings();
+        }
+    }
+
+    /**
+     * Describes readers of the original mappings after compilation. New late readers must extend
+     * this policy before using the mappings; the build report alone only needs a compact snapshot.
+     * The policy must remain stable while compilation workers are active.
+     */
+    protected boolean requiresSourceMappingsAfterCompilation() {
+        /* Default native debug info uses infopoints, not source mappings. */
+        return SubstrateOptions.useDebugInfoGeneration() && SubstrateOptions.DebugCodeInfoUseSourceMappings.getValue(HostedOptionValues.singleton().get());
+    }
+
+    /**
+     * Preserves derived data without retaining the mappings or their source positions. Invoked only
+     * when no late reader needs the originals, avoiding duplicate storage for retaining builds.
+     * Concurrent calls operate on distinct compilation results, but implementations must protect
+     * shared aggregation state and leave the result's mappings intact on error.
+     */
+    protected void preserveSourceMappingData(@SuppressWarnings("unused") HostedMethod method, @SuppressWarnings("unused") CompilationResult result) {
+    }
+
+    /**
      * Invoked in a separate active executor pass after the normal compile queue and before later
      * image-building phases consume compilation results. Implementations may compile additional
      * methods.
      */
     public void afterCompileQueue(@SuppressWarnings("unused") DebugContext debug, @SuppressWarnings("unused") CompileQueue compileQueue) {
+    }
+
+    /**
+     * Selects providers for post-analysis hosted graph preparation and compilation of a method variant.
+     * Implementations must be thread-safe, leave the supplied providers unchanged, and preserve
+     * backend compatibility. Selected providers must remain stable while graphs and templates use them.
+     * <p>
+     * Selecting different providers cannot undo folding or specialization already performed in
+     * application or snippet graphs. Changing constant-reflection, constant-field, or
+     * meta-access-extension providers requires a {@link SnippetCompilationPolicy} registered before
+     * analysis. Return its prepared providers for the method's backend, and ensure application graphs
+     * were also prepared with compatible providers.
+     * <p>
+     * Inlining requires the same instances of all provider services and graph-builder plugins for
+     * caller and inlinee, except that each may retain its original backend code cache. Incompatible
+     * graphs are rejected even for forced inlining.
+     *
+     * @return the supplied providers, or a compatible bundle with selected providers replaced
+     */
+    public HostedProviders selectCompilationProviders(@SuppressWarnings("unused") HostedMethod method, HostedProviders providers) {
+        return providers;
+    }
+
+    /**
+     * Requests hosted preparation of this analyzed method variant for separate compilation or
+     * inlining, without making it a root of normal image compilation. Clients must create and
+     * analyze all required variants before hosted parsing; this hook does not add analysis roots.
+     * Register every possible inlinee variant, including ones selected only after earlier inlining
+     * exposes a new caller/callee pair.
+     */
+    public boolean isAdditionalParseRoot(@SuppressWarnings("unused") HostedMethod method) {
+        return false;
+    }
+
+    /**
+     * Selects the method variant whose graph may be inlined into {@code caller}. The selection does
+     * not change the destination of a call that remains uninlined. Return the callee itself by
+     * default, or another variant of the same Java method with compatible analysis and providers.
+     *
+     * Clients must create and analyze every possible variant, and request its hosted preparation
+     * through {@link #isAdditionalParseRoot} unless it is already a normal parse root. Selection can
+     * occur for calls exposed by earlier inlining; this hook neither prepares graphs nor repairs
+     * earlier specialization.
+     * Implementations must be thread-safe and return a consistent selection for each caller/callee.
+     */
+    public HostedMethod selectInlineeMethod(@SuppressWarnings("unused") HostedMethod caller, HostedMethod callee) {
+        return callee;
+    }
+
+    public final SnippetCompilationPolicy getDefaultSnippetCompilationPolicy() {
+        return defaultSnippetCompilationPolicy;
+    }
+
+    /** Returns additional policies in their build order. The default policy is added automatically. */
+    protected List<SnippetCompilationPolicy> getAdditionalSnippetCompilationPolicies() {
+        return List.of();
+    }
+
+    final HostedProviders createSnippetAnalysisProviders(HostedProviders original) {
+        assert snippetCompilationPolicies == null;
+        HostedProviders defaultProviders = defaultSnippetCompilationPolicy.createAnalysisProviders(original);
+        var policies = new ArrayList<SnippetCompilationPolicy>();
+        policies.add(defaultSnippetCompilationPolicy);
+        for (SnippetCompilationPolicy policy : getAdditionalSnippetCompilationPolicies()) {
+            VMError.guarantee(policies.stream().noneMatch(existing -> existing == policy), "Snippet compilation policies must be unique and must not repeat the default policy");
+            policy.createAnalysisProviders(defaultProviders);
+            policies.add(policy);
+        }
+        snippetCompilationPolicies = List.copyOf(policies);
+        return defaultProviders;
+    }
+
+    /** Returns the ordered policies established during analysis setup. */
+    public final List<SnippetCompilationPolicy> getSnippetCompilationPolicies() {
+        assert snippetCompilationPolicies != null;
+        return snippetCompilationPolicies;
     }
 
     public MethodTypeFlowBuilder createMethodTypeFlowBuilder(PointsToAnalysis bb, PointsToAnalysisMethod method, MethodFlowsGraph flowsGraph, MethodFlowsGraph.GraphKind graphKind) {
@@ -295,6 +426,10 @@ public class HostedConfiguration {
 
     public MetaAccessExtensionProvider createAnalysisMetaAccessExtensionProvider(AnalysisUniverse aUniverse) {
         return new AnalysisMetaAccessExtensionProvider(aUniverse);
+    }
+
+    public MetaAccessExtensionProvider createHostedCompilationMetaAccessExtensionProvider() {
+        return new HostedMetaAccessExtensionProvider();
     }
 
     public MetaAccessExtensionProvider createCompilationMetaAccessExtensionProvider(@SuppressWarnings("unused") MetaAccessProvider metaAccess) {

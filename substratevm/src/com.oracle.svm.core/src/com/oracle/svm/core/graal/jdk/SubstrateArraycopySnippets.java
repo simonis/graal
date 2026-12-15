@@ -36,11 +36,11 @@ import com.oracle.svm.core.JavaMemoryUtil;
 import com.oracle.svm.core.graal.meta.SubstrateForeignCallsProvider;
 import com.oracle.svm.core.graal.snippets.NodeLoweringProvider;
 import com.oracle.svm.core.graal.snippets.SubstrateTemplates;
-import com.oracle.svm.core.hub.DynamicHub;
-import com.oracle.svm.core.hub.LayoutEncoding;
-import com.oracle.svm.core.hub.DynamicHubIntrinsics;
+import com.oracle.svm.guest.staging.core.graal.KnownIntrinsics;
 import com.oracle.svm.core.snippets.SnippetRuntime;
 import com.oracle.svm.core.snippets.SnippetRuntime.SubstrateForeignCallDescriptor;
+import com.oracle.svm.guest.staging.core.hub.DynamicHub;
+import com.oracle.svm.guest.staging.core.hub.LayoutEncoding;
 import com.oracle.svm.guest.staging.snippets.SubstrateForeignCallTarget;
 import com.oracle.svm.core.util.ArrayUtil;
 
@@ -70,7 +70,9 @@ public final class SubstrateArraycopySnippets extends SubstrateTemplates impleme
 
     protected SubstrateArraycopySnippets(OptionValues options, Providers providers, Map<Class<? extends Node>, NodeLoweringProvider<?>> lowerings) {
         super(options, providers);
-        lowerings.put(ArrayCopyNode.class, new SubstrateArrayCopyLowering());
+        /* The backend can register a specialized lowering during configuration. */
+        NodeLoweringProvider<ArrayCopyNode> genericLowering = (node, _) -> lowerToGenericArraycopy(node);
+        lowerings.putIfAbsent(ArrayCopyNode.class, genericLowering);
     }
 
     /**
@@ -82,8 +84,8 @@ public final class SubstrateArraycopySnippets extends SubstrateTemplates impleme
         if (fromArray == null || toArray == null) {
             throw new NullPointerException();
         }
-        DynamicHub fromHub = DynamicHubIntrinsics.readHub(fromArray);
-        DynamicHub toHub = DynamicHubIntrinsics.readHub(toArray);
+        DynamicHub fromHub = KnownIntrinsics.readHub(fromArray);
+        DynamicHub toHub = KnownIntrinsics.readHub(toArray);
         int fromLayoutEncoding = fromHub.getLayoutEncoding();
 
         if (LayoutEncoding.isPrimitiveArray(fromLayoutEncoding)) {
@@ -118,17 +120,14 @@ public final class SubstrateArraycopySnippets extends SubstrateTemplates impleme
         throw new ArrayStoreException();
     }
 
-    static final class SubstrateArrayCopyLowering implements NodeLoweringProvider<ArrayCopyNode> {
-        @Override
-        public void lower(ArrayCopyNode node, LoweringTool tool) {
-            StructuredGraph graph = node.graph();
-            ForeignCallWithExceptionNode call = graph.add(new ForeignCallWithExceptionNode(ARRAYCOPY, node.getSource(), node.getSourcePosition(), node.getDestination(),
-                            node.getDestinationPosition(), node.getLength()));
-            call.setStateAfter(node.stateAfter());
-            call.setStateDuring(node.stateDuring());
-            call.setBci(node.bci());
-            graph.replaceWithExceptionSplit(node, call);
-        }
+    public static void lowerToGenericArraycopy(BasicArrayCopyNode node) {
+        StructuredGraph graph = node.graph();
+        ForeignCallWithExceptionNode call = graph.add(new ForeignCallWithExceptionNode(ARRAYCOPY, node.getSource(), node.getSourcePosition(), node.getDestination(),
+                        node.getDestinationPosition(), node.getLength()));
+        call.setStateAfter(node.stateAfter());
+        call.setStateDuring(node.stateDuring());
+        call.setBci(node.bci());
+        graph.replaceWithExceptionSplit(node, call);
     }
 
     @NodeInfo(allowedUsageTypes = {InputType.Memory, InputType.Value}, cycles = CYCLES_UNKNOWN, size = SIZE_UNKNOWN)
@@ -142,13 +141,7 @@ public final class SubstrateArraycopySnippets extends SubstrateTemplates impleme
         @Override
         public void lower(LoweringTool tool) {
             if (graph().getGuardsStage().areFrameStatesAtDeopts()) {
-                StructuredGraph graph = graph();
-                ForeignCallWithExceptionNode call = graph.add(new ForeignCallWithExceptionNode(ARRAYCOPY, getSource(), getSourcePosition(), getDestination(),
-                                getDestinationPosition(), getLength()));
-                call.setStateAfter(stateAfter());
-                call.setStateDuring(stateDuring());
-                call.setBci(bci());
-                graph.replaceWithExceptionSplit(this, call);
+                lowerToGenericArraycopy(this);
             }
         }
 

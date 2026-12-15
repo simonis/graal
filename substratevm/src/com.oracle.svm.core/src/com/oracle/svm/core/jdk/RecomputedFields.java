@@ -35,10 +35,10 @@ import java.lang.reflect.Modifier;
 import java.nio.charset.CharsetDecoder;
 import java.util.concurrent.ForkJoinPool;
 
-import org.graalvm.nativeimage.ImageSingletons;
 import org.graalvm.nativeimage.Platforms;
 import org.graalvm.nativeimage.impl.InternalPlatform;
-import org.graalvm.nativeimage.impl.RuntimeClassInitializationSupport;
+import com.oracle.svm.util.GuestAccess;
+import com.oracle.svm.util.JVMCIRuntimeClassInitializationSupport;
 
 import com.oracle.svm.shared.util.SubstrateUtil;
 import com.oracle.svm.core.annotate.Alias;
@@ -66,7 +66,7 @@ final class Target_java_nio_charset_CharsetEncoder {
 
 @TargetClass(className = "java.util.concurrent.atomic.AtomicReferenceFieldUpdater$AtomicReferenceFieldUpdaterImpl")
 final class Target_java_util_concurrent_atomic_AtomicReferenceFieldUpdater_AtomicReferenceFieldUpdaterImpl {
-    @Alias @RecomputeFieldValue(kind = AtomicFieldUpdaterOffset) //
+    @Alias @RecomputeFieldValue(kind = AtomicFieldUpdaterOffset, isFinal = true) //
     private long offset;
 
     /** the same as tclass, used for checks */
@@ -119,7 +119,7 @@ final class Target_java_util_concurrent_atomic_AtomicReferenceFieldUpdater_Atomi
 
 @TargetClass(className = "java.util.concurrent.atomic.AtomicIntegerFieldUpdater$AtomicIntegerFieldUpdaterImpl")
 final class Target_java_util_concurrent_atomic_AtomicIntegerFieldUpdater_AtomicIntegerFieldUpdaterImpl {
-    @Alias @RecomputeFieldValue(kind = AtomicFieldUpdaterOffset) //
+    @Alias @RecomputeFieldValue(kind = AtomicFieldUpdaterOffset, isFinal = true) //
     private long offset;
 
     /** the same as tclass, used for checks */
@@ -156,7 +156,7 @@ final class Target_java_util_concurrent_atomic_AtomicIntegerFieldUpdater_AtomicI
 
 @TargetClass(className = "java.util.concurrent.atomic.AtomicLongFieldUpdater$CASUpdater")
 final class Target_java_util_concurrent_atomic_AtomicLongFieldUpdater_CASUpdater {
-    @Alias @RecomputeFieldValue(kind = AtomicFieldUpdaterOffset) //
+    @Alias @RecomputeFieldValue(kind = AtomicFieldUpdaterOffset, isFinal = true) //
     private long offset;
 
     /** the same as tclass, used for checks */
@@ -212,7 +212,7 @@ final class AtomicFieldUpdaterAccessCheck {
 class InnocuousForkJoinWorkerThreadFeature implements InternalFeature {
     @Override
     public void duringSetup(DuringSetupAccess access) {
-        ImageSingletons.lookup(RuntimeClassInitializationSupport.class).initializeAtRunTime(access.findClassByName("java.util.concurrent.ForkJoinWorkerThread$InnocuousForkJoinWorkerThread"),
+        JVMCIRuntimeClassInitializationSupport.singleton().initializeAtRunTime(GuestAccess.get().lookupType("java.util.concurrent.ForkJoinWorkerThread$InnocuousForkJoinWorkerThread"),
                         "innocuousThreadGroup must be initialized at run time");
     }
 }

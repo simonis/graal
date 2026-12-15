@@ -47,11 +47,13 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.lang.invoke.MethodHandles.Lookup;
 import java.lang.reflect.Constructor;
+import java.lang.reflect.Method;
 import java.lang.reflect.Type;
 import java.math.BigInteger;
 import java.net.URI;
 import java.net.URL;
 import java.nio.ByteBuffer;
+import java.nio.channels.SeekableByteChannel;
 import java.nio.charset.Charset;
 import java.nio.file.Path;
 import java.time.ZoneId;
@@ -119,6 +121,7 @@ import com.oracle.truffle.api.TruffleSafepoint.InterruptibleFunction;
 import com.oracle.truffle.api.TruffleStackTraceElement;
 import com.oracle.truffle.api.frame.Frame;
 import com.oracle.truffle.api.frame.FrameDescriptor;
+import com.oracle.truffle.api.frame.FrameInstance;
 import com.oracle.truffle.api.frame.FrameExtensions;
 import com.oracle.truffle.api.frame.MaterializedFrame;
 import com.oracle.truffle.api.frame.VirtualFrame;
@@ -134,6 +137,7 @@ import com.oracle.truffle.api.nodes.ExecutionSignature;
 import com.oracle.truffle.api.nodes.IndirectCallNode;
 import com.oracle.truffle.api.nodes.LanguageInfo;
 import com.oracle.truffle.api.nodes.Node;
+import com.oracle.truffle.api.nodes.NodeVisitor;
 import com.oracle.truffle.api.nodes.RootNode;
 import com.oracle.truffle.api.provider.InternalResourceProvider;
 import com.oracle.truffle.api.provider.TruffleLanguageProvider;
@@ -220,6 +224,8 @@ public abstract class Accessor {
 
         public abstract CallTarget getCallTargetWithoutInitialization(RootNode root);
 
+        public abstract RootCallTarget initializeTarget(RootNode root, ExecutionSignature signature);
+
         public abstract EncapsulatingNodeReference createEncapsulatingNodeReference(Thread thread);
 
         public abstract boolean isSameFrame(RootNode root, Frame frame1, Frame frame2);
@@ -229,6 +235,8 @@ public abstract class Accessor {
         public abstract boolean isCaptureFramesForTrace(RootNode rootNode, boolean compiled);
 
         public abstract boolean prepareForCompilation(RootNode rootNode, boolean rootCompilation, int compilationTier, boolean lastTier);
+
+        public abstract void visitCloneableNodes(RootNode rootNode, NodeVisitor visitor);
 
         public abstract Node findInstrumentableCallNode(RootNode root, Node callNode, Frame frame, int bytecodeIndex);
     }
@@ -343,6 +351,8 @@ public abstract class Accessor {
         public abstract Class<?> getRawTypeFromGenericType(Type genericType, Class<?> defaultRawType);
 
         public abstract Type findActualTypeArgument(Type typeOrTypeVar, Type genericTargetType);
+
+        public abstract Map<String, Map<String, Long>> readZipEntries(SeekableByteChannel channel) throws IOException;
     }
 
     public abstract static class StringsSupport extends Support {
@@ -883,6 +893,10 @@ public abstract class Accessor {
         public abstract Source getSourceReceiver(org.graalvm.polyglot.Source source);
 
         public abstract TruffleLogger getEngineLogger(Object polyglotEngine);
+
+        public abstract long getPlatformStackEnd();
+
+        public abstract Throwable migrateTruffleException(Object receivingContext, RuntimeException exception, Object valueContext);
     }
 
     public abstract static class LanguageSupport extends Support {
@@ -938,6 +952,8 @@ public abstract class Accessor {
         public abstract OptionDescriptors describeSourceOptions(TruffleLanguage<?> language, String requiredGroup);
 
         public abstract void addStackFrameInfo(Node callNode, RootCallTarget root, Throwable e, Frame frame);
+
+        public abstract void addStackFrameInfo(Node callNode, RootCallTarget root, Throwable e, Frame frame, int bytecodeIndex);
 
         public abstract boolean isThreadAccessAllowed(Env env, Thread current, boolean singleThread);
 
@@ -1192,6 +1208,8 @@ public abstract class Accessor {
 
         public abstract int getStackTraceElementLimit(Object receiver);
 
+        public abstract int getBytecodeIndex(Object receiver);
+
         public abstract Node getLocation(Object receiver);
 
         public abstract boolean assertGuestObject(Object guestObject);
@@ -1221,11 +1239,27 @@ public abstract class Accessor {
             }
         }
 
-        public abstract RootCallTarget newCallTarget(CallTarget source, RootNode rootNode);
+        public boolean supportsExactGeneratedProxyCall(@SuppressWarnings("unused") Method method) {
+            return false;
+        }
+
+        public void setExactGeneratedProxyEntries(Method[] entries) {
+            if (entries.length != 0) {
+                throw CompilerDirectives.shouldNotReachHere("Exact generated proxy entries are not supported by this runtime");
+            }
+        }
+
+        public abstract RuntimeCallTarget newCallTarget(CallTarget source, RootNode rootNode);
+
+        public RuntimeCallTarget newCallTarget(CallTarget source, RootNode rootNode, @SuppressWarnings("unused") ExecutionSignature signature) {
+            return newCallTarget(source, rootNode);
+        }
 
         public abstract long getCallTargetId(CallTarget target);
 
         public abstract boolean isLoaded(CallTarget callTarget);
+
+        public abstract int getBytecodeIndex(FrameInstance frameInstance, Frame frame);
 
         public abstract void notifyOnLoad(CallTarget callTarget);
 
@@ -1475,73 +1509,13 @@ public abstract class Accessor {
 
     public abstract static class JavaLangSupport {
 
-        private static volatile Consumer<? super Thread> onMountCallBack;
-        private static volatile Consumer<? super Thread> onUnmountCallBack;
-
-        public final void registerVirtualThreadMountHooks(Consumer<? super Thread> onMount, Consumer<? super Thread> onUnmount) {
-            if (onMountCallBack != null) {
-                throw new IllegalStateException("OnMount callback is already set");
-            }
-            if (onUnmountCallBack != null) {
-                throw new IllegalStateException("OnUnmount callback is already set");
-            }
-            onMountCallBack = onMount;
-            onUnmountCallBack = onUnmount;
-            registerJVMTIHook();
-        }
+        public abstract void registerVirtualThreadMountHooks(Consumer<? super Thread> onMount, Consumer<? super Thread> onUnmount);
 
         public abstract Thread currentCarrierThread();
 
-        /**
-         * Executes the given {@code action} while the current virtual thread is pinned to its
-         * carrier thread.
-         * <p>
-         * Pinning a virtual thread prevents the scheduler from mounting it on a different carrier
-         * thread for the duration of the {@code action}. This ensures that the carrier thread
-         * remains stable for operations that require thread local affinity or depend on native
-         * thread identity.
-         * <p>
-         * If the current thread is not a virtual thread, then no pinning is performed and the
-         * {@code action} is executed normally. In this case the call behaves as a simple
-         * {@code action.get()} invocation without any interaction with the virtual-thread
-         * scheduler.
-         * <p>
-         * Pinning is performed by the native method {@link #runPinned0(Supplier)}, which enters a
-         * region where the virtual-thread scheduler is prevented from unmounting the current
-         * virtual thread from its carrier thread. The virtual thread remains mounted on the same
-         * carrier for the duration of the call, and is unpinned when the native method returns.
-         */
-        public final <T> T runInPinnedVirtualThread(Supplier<T> action) {
-            if (JDKAccessor.isVirtualThread(Thread.currentThread())) {
-                return runPinned0(action);
-            } else {
-                return action.get();
-            }
-        }
+        public abstract <T> T runInPinnedVirtualThread(Supplier<T> action);
 
         public abstract <T> ThreadLocal<T> createTerminatingThreadLocal(Supplier<T> initialValue, Consumer<T> onThreadTermination);
-
-        private static native <T> T runPinned0(Supplier<T> action);
-
-        private static native void registerJVMTIHook();
-
-        /** Called from a JVMTI VirtualThreadMount hook. */
-        @SuppressWarnings("unused")
-        private static void mountHook(Thread currentThread) {
-            if (Thread.currentThread() != currentThread) {
-                throw CompilerDirectives.shouldNotReachHere("Thread.currentThread() not matching");
-            }
-            onMountCallBack.accept(currentThread);
-        }
-
-        /** Called from a JVMTI VirtualThreadUnmount hook. */
-        @SuppressWarnings("unused")
-        private static void unmountHook(Thread currentThread) {
-            if (Thread.currentThread() != currentThread) {
-                throw CompilerDirectives.shouldNotReachHere("Thread.currentThread() not matching");
-            }
-            onUnmountCallBack.accept(currentThread);
-        }
     }
 
     public abstract static class MemorySupport extends Support {

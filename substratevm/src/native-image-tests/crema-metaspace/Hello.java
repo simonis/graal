@@ -29,11 +29,11 @@ import java.util.function.IntUnaryOperator;
 
 /**
  * Defined at run time by the Crema metaspace tests in
- * {@code com.oracle.svm.test.crema.CremaMetaspaceTest}.
+ * {@code com.oracle.svm.test.junit.nativeimage.crema.CremaMetaspaceTest}.
  * <p>
  * This file is not compiled directly into the test image. It is included indirectly as the byte
  * array {@code CremaPayloads.HELLO_CLASS} in
- * {@code src/com.oracle.svm.test/src/com/oracle/svm/test/crema/CremaPayloads.java}, which the
+ * {@code src/com.oracle.svm.test.junit.nativeimage/src/com/oracle/svm/test/junit/nativeimage/crema/CremaPayloads.java}, which the
  * tests write to a temporary class file at run time. After changing this file, regenerate that
  * byte array with {@code regenerate.sh} in this directory.
  * <p>

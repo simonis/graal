@@ -35,7 +35,6 @@ import java.util.concurrent.atomic.AtomicInteger;
 import com.oracle.svm.core.code.RuntimeCodeInfoMemory;
 import com.oracle.svm.core.heap.StoredContinuation;
 import com.oracle.svm.core.heap.Target_java_lang_ref_Reference;
-import com.oracle.svm.core.hub.DynamicHub;
 import com.oracle.svm.core.jvmstat.PerfLong;
 import com.oracle.svm.core.jvmstat.PerfStringVariable;
 import com.oracle.svm.core.thread.PlatformThreads;
@@ -50,6 +49,7 @@ import com.oracle.svm.core.g1.G1PerfData.G1GCPolicyPerfData;
 import com.oracle.svm.core.g1.G1PerfData.G1GenerationPerfData;
 import com.oracle.svm.core.g1.G1PerfData.G1SpacePerfData;
 import com.oracle.svm.core.g1.G1PerfData.G1TLABPerfData;
+import com.oracle.svm.guest.staging.core.hub.DynamicHub;
 import com.oracle.svm.hosted.gc.shared.NativeGCAccessedFields.AccessedClass;
 import com.oracle.svm.hosted.gc.shared.NativeGCAccessedFields.FieldAccessKind;
 import com.oracle.svm.hosted.gc.shared.NativeGCAccessedFields.InstanceField;
@@ -72,7 +72,8 @@ public class G1AccessedFields {
                                     new InstanceField("hubType", FieldAccessKind.READ),
                                     new InstanceField("referenceType", FieldAccessKind.READ),
                                     new InstanceField("layoutEncoding", FieldAccessKind.READ),
-                                    new InstanceField("componentType", FieldAccessKind.READ),
+                                    new InstanceField("arrayDimensions", FieldAccessKind.READ, OPEN_TYPE_WORLD_HUB_LAYOUT),
+                                    new InstanceField("arrayElementalType", FieldAccessKind.READ, OPEN_TYPE_WORLD_HUB_LAYOUT),
                                     new InstanceField("referenceMapCompressedOffset", FieldAccessKind.READ),
                                     new InstanceField("typeCheckStart", FieldAccessKind.READ, CLOSED_TYPE_WORLD_HUB_LAYOUT),
                                     new InstanceField("typeCheckRange", FieldAccessKind.READ, CLOSED_TYPE_WORLD_HUB_LAYOUT),

@@ -24,6 +24,7 @@
  */
 package com.oracle.svm.core.heap;
 
+import com.oracle.svm.core.jdk.management.VMManagementBean;
 import java.lang.management.ManagementFactory;
 import java.lang.management.MemoryPoolMXBean;
 import java.lang.management.MemoryType;
@@ -41,7 +42,7 @@ import sun.management.Util;
  * the peak usage is the current usage. The pool is not collected, so there is no collection usage.
  * Usage thresholds are not supported.
  */
-public abstract class AbstractNonHeapMemoryPoolMXBean extends AbstractMXBean implements MemoryPoolMXBean {
+public abstract class AbstractNonHeapMemoryPoolMXBean extends AbstractMXBean implements MemoryPoolMXBean, VMManagementBean {
     private final String name;
     private final String managerName;
 

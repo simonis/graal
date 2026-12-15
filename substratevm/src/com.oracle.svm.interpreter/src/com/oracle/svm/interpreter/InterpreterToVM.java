@@ -28,6 +28,7 @@ package com.oracle.svm.interpreter;
 import static com.oracle.svm.interpreter.InterpreterOptions.DebuggerWithInterpreter;
 import static com.oracle.svm.interpreter.InterpreterOptions.InterpreterTraceSupport;
 import static com.oracle.svm.interpreter.InterpreterUtil.forceTraceInterpreter;
+import static com.oracle.svm.interpreter.metadata.Bytecodes.INVOKEINTERFACE;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
@@ -43,16 +44,17 @@ import org.graalvm.word.impl.Word;
 import com.oracle.svm.core.SubstrateOptions;
 import com.oracle.svm.core.SubstrateTarget;
 import com.oracle.svm.core.classinitialization.EnsureClassInitializedNode;
-import com.oracle.svm.core.hub.DynamicHub;
-import com.oracle.svm.core.hub.DynamicHubIntrinsics;
+import com.oracle.svm.core.graal.snippets.OpenTypeWorldDispatchTableSnippets;
+import com.oracle.svm.guest.staging.core.hub.DynamicHub;
 import com.oracle.svm.core.hub.DynamicHubUtils;
-import com.oracle.svm.core.hub.LayoutEncoding;
+import com.oracle.svm.guest.staging.core.hub.LayoutEncoding;
 import com.oracle.svm.core.hub.RuntimeClassLoading;
+import com.oracle.svm.core.hub.crema.CremaResolvedJavaMethod;
 import com.oracle.svm.guest.staging.meta.MethodRef;
 import com.oracle.svm.core.monitor.MonitorInflationCause;
 import com.oracle.svm.core.monitor.MonitorSupport;
-import com.oracle.svm.guest.staging.core.graal.KnownIntrinsics;
 import com.oracle.svm.espresso.shared.resolver.CallKind;
+import com.oracle.svm.guest.staging.core.graal.KnownIntrinsics;
 import com.oracle.svm.guest.staging.jdk.InternalVMMethod;
 import com.oracle.svm.guest.staging.log.Log;
 import com.oracle.svm.interpreter.metadata.CremaResolvedJavaMethodImpl;
@@ -288,8 +290,8 @@ public final class InterpreterToVM {
             return;
         }
 
-        DynamicHub componentHub = DynamicHubIntrinsics.readHub(array).getComponentHub();
-        DynamicHub valueHub = DynamicHubIntrinsics.readHub(value);
+        DynamicHub componentHub = KnownIntrinsics.readHub(array).getComponentHub();
+        DynamicHub valueHub = KnownIntrinsics.readHub(value);
         if (!ClassIsAssignableFromNode.isAssignableFrom(componentHub, valueHub, true)) {
             throw SemanticJavaException.raiseArrayStoreException(valueHub);
         }
@@ -782,7 +784,7 @@ public final class InterpreterToVM {
     }
 
     public static DynamicHub getObjectHub(Object object) {
-        return DynamicHubIntrinsics.readHub(object);
+        return KnownIntrinsics.readHub(object);
     }
 
     public static boolean isAssignableFrom(DynamicHub typeHub, DynamicHub instanceHub) {
@@ -841,7 +843,7 @@ public final class InterpreterToVM {
     public static Object createNewReferenceArray(InterpreterResolvedJavaType componentType, int length) throws SemanticJavaException {
         assert componentType.getJavaKind() != JavaKind.Void;
         assert !componentType.getJavaKind().isPrimitive();
-        assert getDimensions(componentType) + 1 <= 255;
+        assert DynamicHub.fromClass(componentType.getJavaClass()).getArrayDimensions() + 1 <= 255;
         if (length < 0) {
             throw SemanticJavaException.raiseNegativeArraySizeException(length);
         }
@@ -861,18 +863,10 @@ public final class InterpreterToVM {
         }
     }
 
-    private static int getDimensions(ResolvedJavaType object) {
-        int dimensions = 0;
-        for (ResolvedJavaType elem = object; elem.isArray(); elem = elem.getComponentType()) {
-            dimensions++;
-        }
-        return dimensions;
-    }
-
     public static Object createMultiArray(InterpreterResolvedJavaType multiArrayType, int[] dimensions) throws SemanticJavaException {
         assert dimensions.length > 0;
-        assert getDimensions(multiArrayType) >= dimensions.length;
-        assert getDimensions(multiArrayType) <= 255;
+        assert DynamicHub.fromClass(multiArrayType.getJavaClass()).getArrayDimensions() >= dimensions.length;
+        assert DynamicHub.fromClass(multiArrayType.getJavaClass()).getArrayDimensions() <= 255;
         for (int d : dimensions) {
             if (d < 0) {
                 throw SemanticJavaException.raiseNegativeArraySizeException(d);
@@ -938,9 +932,21 @@ public final class InterpreterToVM {
     }
 
     private static InterpreterResolvedJavaMethod peekAtInterpreterVTable(InterpreterResolvedObjectType seedType, Class<?> thisClass, int vTableIndex, boolean interfaceDispatch) {
+        InterpreterResolvedObjectType objectType = getInterpreterObjectType(thisClass);
+        int idx;
+        if (SubstrateOptions.useClosedTypeWorldHubLayout() || !interfaceDispatch) {
+            idx = vTableIndex;
+        } else {
+            idx = vTableIndex + objectType.determineITableStartingIndex(seedType);
+        }
+        return peekAtInterpreterVTable(objectType, idx);
+    }
+
+    @AlwaysInline("Share receiver metadata access between dispatch paths")
+    private static InterpreterResolvedObjectType getInterpreterObjectType(Class<?> thisClass) {
         ResolvedJavaType thisType;
         if (RuntimeClassLoading.isSupported()) {
-            thisType = DynamicHub.fromClass(thisClass).getInterpreterType();
+            thisType = DynamicHubUtils.getInterpreterType(DynamicHub.fromClass(thisClass));
         } else {
             assert DebuggerWithInterpreter.getValue();
             DebuggerSupport interpreterSupport = ImageSingletons.lookup(DebuggerSupport.class);
@@ -949,16 +955,14 @@ public final class InterpreterToVM {
         VMError.guarantee(thisType != null);
         VMError.guarantee(thisType instanceof InterpreterResolvedObjectType);
 
-        InterpreterResolvedObjectType objectType = (InterpreterResolvedObjectType) thisType;
+        return (InterpreterResolvedObjectType) thisType;
+    }
+
+    @AlwaysInline("Share dispatch-table entry access between dispatch paths")
+    private static InterpreterResolvedJavaMethod peekAtInterpreterVTable(InterpreterResolvedObjectType objectType, int idx) {
         InterpreterResolvedJavaMethod[] vTable = objectType.getVtable();
         VMError.guarantee(vTable != null);
 
-        int idx;
-        if (SubstrateOptions.useClosedTypeWorldHubLayout() || !interfaceDispatch) {
-            idx = vTableIndex;
-        } else {
-            idx = vTableIndex + objectType.determineITableStartingIndex(seedType);
-        }
         if (idx < 0 || idx >= vTable.length) {
             throw VMError.shouldNotReachHere(MetadataUtil.fmt("Invalid vtable index: %s, for vtable length: %s, and receiver type: %s", idx, vTable.length, objectType));
         }
@@ -971,12 +975,46 @@ public final class InterpreterToVM {
                     throws SemanticJavaException {
         boolean trace = InterpreterTraceSupport.getValue() && !quiet && InterpreterOptions.InterpreterTrace.getValue();
 
-        if (trace) {
-            forceTraceInterpreter().string("Dispatching ").string(callKind.toString()).string(" invocation for seed: ").string(seedMethod.toString()).newline();
-        }
+        traceInvocation(seedMethod, callKind, trace);
 
         // First, find the target method.
         InterpreterResolvedJavaMethod target = resolveCallSiteTarget(seedMethod, calleeArgs, callKind, trace);
+        return invokeResolvedTarget(seedMethod, target, calleeArgs, stayInInterpreter, trace);
+    }
+
+    /**
+     * Validates the receiver and dispatches using one hashed interface entry. The caller must have
+     * profiled and null-checked the receiver, and established that the symbolic interface equals
+     * the seed's declaring interface, whose ID is covered by interface hashing.
+     */
+    @NeverInline("Keep checked interface dispatch out of bytecode-handler stubs")
+    static Object dispatchCheckedInterfaceInvocation(InterpreterResolvedJavaMethod seedMethod, Object[] calleeArgs, boolean stayInInterpreter) {
+        assert seedMethod.getDeclaringClass().isInterface() && seedMethod.hasDispatchIndex();
+        boolean trace = InterpreterTraceSupport.getValue() && InterpreterOptions.InterpreterTrace.getValue();
+        traceInvocation(seedMethod, CallKind.ITABLE_LOOKUP, trace);
+
+        Class<?> receiverClass = calleeArgs[0].getClass();
+        DynamicHub receiverHub = DynamicHub.fromClass(receiverClass);
+        InterpreterResolvedObjectType seedInterface = seedMethod.getDeclaringClass();
+        long offset = OpenTypeWorldDispatchTableSnippets.findHashedITableStartingOffset(receiverHub, seedInterface.getHub().getInterfaceID());
+        if (GraalDirectives.injectBranchProbability(GraalDirectives.SLOWPATH_PROBABILITY, offset < 0)) {
+            throw Interpreter.incompatibleInvokeReceiver(DynamicHubUtils.getInterpreterType(receiverHub), seedInterface, INVOKEINTERFACE);
+        }
+
+        int index = seedMethod.getVTableIndex() + InterpreterResolvedObjectType.itableOffsetToIndex(offset);
+        InterpreterResolvedJavaMethod target = peekAtInterpreterVTable(getInterpreterObjectType(receiverClass), index);
+        return invokeResolvedTarget(seedMethod, target, calleeArgs, stayInInterpreter, trace);
+    }
+
+    @AlwaysInline("Fold tracing in the dispatch entries")
+    private static void traceInvocation(InterpreterResolvedJavaMethod seedMethod, CallKind callKind, boolean trace) {
+        if (trace) {
+            forceTraceInterpreter().string("Dispatching ").string(callKind.toString()).string(" invocation for seed: ").string(seedMethod.toString()).newline();
+        }
+    }
+
+    @AlwaysInline("Keep resolved invocation handling consistent across dispatch entries")
+    private static Object invokeResolvedTarget(InterpreterResolvedJavaMethod seedMethod, InterpreterResolvedJavaMethod target, Object[] calleeArgs, boolean stayInInterpreter, boolean trace) {
         boolean callRuntimeLoadedJNI = target.isNative() && target instanceof CremaResolvedJavaMethodImpl;
 
         // Next, determine whether the call should stay in interpreter or call the compiled target.
@@ -1049,13 +1087,25 @@ public final class InterpreterToVM {
         }
     }
 
-    @AlwaysInline("Fold invocation tracing in the dispatch entry")
-    private static boolean shouldCallAOTEntryPoint(boolean stayInInterpreter, InterpreterResolvedJavaMethod target, boolean trace) {
-        boolean canBeInterpreterInvoked = target.hasBytecodes() ||
+    static boolean canInvoke(InterpreterResolvedJavaMethod target) {
+        return target instanceof CremaResolvedJavaMethod && target.isNative() || canBeInterpreterInvoked(target) || canBeAOTCalled(target);
+    }
+
+    private static boolean canBeInterpreterInvoked(InterpreterResolvedJavaMethod target) {
+        return target.hasBytecodes() ||
                         (RuntimeClassLoading.isSupported() && target.isSignaturePolymorphicIntrinsic());
-        boolean canBeAOTCalled = target.hasNativeEntryPoint() &&
+    }
+
+    private static boolean canBeAOTCalled(InterpreterResolvedJavaMethod target) {
+        return target.hasNativeEntryPoint() &&
                         target.getNativeEntryPoint().isNonNull() &&
                         !target.getNativeEntryPoint().equal(InterpreterKnownCompiledEntryPoints.getMethodNotCompiledHandler());
+    }
+
+    @AlwaysInline("Fold invocation tracing in the dispatch entry")
+    private static boolean shouldCallAOTEntryPoint(boolean stayInInterpreter, InterpreterResolvedJavaMethod target, boolean trace) {
+        boolean canBeInterpreterInvoked = canBeInterpreterInvoked(target);
+        boolean canBeAOTCalled = canBeAOTCalled(target);
 
         if (!canBeInterpreterInvoked && !canBeAOTCalled) {
             String source;

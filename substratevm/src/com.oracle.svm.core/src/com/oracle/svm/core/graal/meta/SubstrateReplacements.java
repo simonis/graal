@@ -25,8 +25,7 @@
 package com.oracle.svm.core.graal.meta;
 
 import static com.oracle.svm.shared.util.VMError.shouldNotReachHere;
-import static jdk.graal.compiler.nodes.graphbuilderconf.InlineInvokePlugin.InlineInfo.createIntrinsicInlineInfo;
-import static jdk.graal.compiler.nodes.graphbuilderconf.IntrinsicContext.CompilationContext.INLINE_AFTER_PARSING;
+import static jdk.graal.compiler.nodes.graphbuilderconf.InlineInvokePlugin.InlineInfo.createStandardInlineInfo;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -90,6 +89,7 @@ import jdk.graal.compiler.printer.GraalDebugHandlersFactory;
 import jdk.graal.compiler.replacements.ConstantBindingParameterPlugin;
 import jdk.graal.compiler.replacements.PEGraphDecoder;
 import jdk.graal.compiler.replacements.ReplacementsImpl;
+import jdk.graal.compiler.replacements.SnippetTemplateRegistry;
 import jdk.graal.compiler.word.WordTypes;
 import jdk.vm.ci.code.TargetDescription;
 import jdk.vm.ci.meta.JavaConstant;
@@ -141,7 +141,7 @@ public class SubstrateReplacements extends ReplacementsImpl {
             }
 
             // Force inlining when parsing replacements
-            return createIntrinsicInlineInfo(method, defaultBytecodeProvider);
+            return createStandardInlineInfo(method);
         }
     }
 
@@ -156,8 +156,13 @@ public class SubstrateReplacements extends ReplacementsImpl {
 
     @Platforms(Platform.HOSTED_ONLY.class)
     public SubstrateReplacements(Providers providers, BytecodeProvider bytecodeProvider, TargetDescription target, GraphMakerFactory graphMakerFactory) {
-        // Snippets cannot have optimistic assumptions.
-        super(new GraalDebugHandlersFactory(providers.getSnippetReflection()), providers, bytecodeProvider, target);
+        this(providers, bytecodeProvider, target, graphMakerFactory, SnippetTemplateRegistry.create());
+    }
+
+    @Platforms(Platform.HOSTED_ONLY.class)
+    public SubstrateReplacements(Providers providers, BytecodeProvider bytecodeProvider, TargetDescription target, GraphMakerFactory graphMakerFactory,
+                    SnippetTemplateRegistry templateRegistry) {
+        super(new GraalDebugHandlersFactory(providers.getSnippetReflection()), providers, bytecodeProvider, target, templateRegistry);
         this.builder = new Builder(graphMakerFactory);
     }
 
@@ -243,10 +248,10 @@ public class SubstrateReplacements extends ReplacementsImpl {
             PEGraphDecoder graphDecoder = new PEGraphDecoder(SubstrateTarget.getArchitecture(), result, providers, null, snippetPlugins, new InlineInvokePlugin[0], parameterPlugin, null,
                             null, new ConcurrentHashMap<>(), new ConcurrentHashMap<>(), true, false) {
 
-                private final IntrinsicContext intrinsic = new IntrinsicContext(method, null, providers.getReplacements().getDefaultReplacementBytecodeProvider(), INLINE_AFTER_PARSING, false);
+                private final IntrinsicContext intrinsic = new IntrinsicContext(method, null, providers.getReplacements().getDefaultReplacementBytecodeProvider());
 
                 @Override
-                protected EncodedGraph lookupEncodedGraph(ResolvedJavaMethod lookupMethod, BytecodeProvider intrinsicBytecodeProvider) {
+                protected EncodedGraph lookupEncodedGraph(ResolvedJavaMethod lookupMethod) {
                     if (lookupMethod.equals(method)) {
                         assert !result.trackNodeSourcePosition() || encodedGraph.trackNodeSourcePosition();
                         return encodedGraph;

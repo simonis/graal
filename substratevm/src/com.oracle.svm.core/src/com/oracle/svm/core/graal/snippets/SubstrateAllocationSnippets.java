@@ -57,12 +57,12 @@ import com.oracle.svm.core.graal.meta.SubstrateForeignCallsProvider;
 import com.oracle.svm.core.graal.nodes.NewPodInstanceNode;
 import com.oracle.svm.core.graal.nodes.NewStoredContinuationNode;
 import com.oracle.svm.core.graal.nodes.SubstrateFieldLocationIdentity;
-import com.oracle.svm.core.heap.Heap;
+import com.oracle.svm.guest.staging.core.heap.Heap;
 import com.oracle.svm.core.heap.Pod;
-import com.oracle.svm.core.hub.DynamicHub;
-import com.oracle.svm.core.hub.DynamicHubCompanion;
-import com.oracle.svm.core.hub.DynamicHubProvider;
-import com.oracle.svm.core.hub.LayoutEncoding;
+import com.oracle.svm.guest.staging.core.hub.DynamicHub;
+import com.oracle.svm.guest.staging.core.hub.DynamicHubCompanion;
+import com.oracle.svm.core.hub.DynamicHubUtils;
+import com.oracle.svm.guest.staging.core.hub.LayoutEncoding;
 import com.oracle.svm.core.hub.RuntimeClassLoading;
 import com.oracle.svm.core.identityhashcode.IdentityHashCodeSupport;
 import com.oracle.svm.jvmci.shared.meta.SharedType;
@@ -94,6 +94,7 @@ import jdk.graal.compiler.graph.Node.ConstantNodeParameter;
 import jdk.graal.compiler.graph.Node.NodeIntrinsic;
 import jdk.graal.compiler.nodes.ConstantNode;
 import jdk.graal.compiler.nodes.FixedNode;
+import jdk.graal.compiler.nodes.GraphState.StageFlag;
 import jdk.graal.compiler.nodes.NamedLocationIdentity;
 import jdk.graal.compiler.nodes.PiNode;
 import jdk.graal.compiler.nodes.SnippetAnchorNode;
@@ -122,6 +123,9 @@ import jdk.graal.compiler.replacements.SnippetCounter;
 import jdk.graal.compiler.replacements.SnippetTemplate;
 import jdk.graal.compiler.replacements.SnippetTemplate.Arguments;
 import jdk.graal.compiler.replacements.SnippetTemplate.SnippetInfo;
+import jdk.graal.compiler.vector.replacements.LoweredDynamicNewObjectArrayNode;
+import jdk.graal.compiler.vector.replacements.LoweredDynamicNewUnknownArrayNode;
+import jdk.graal.compiler.vector.replacements.LoweredNewArrayNode;
 import jdk.vm.ci.meta.JavaKind;
 import jdk.vm.ci.meta.ResolvedJavaField;
 import jdk.vm.ci.meta.ResolvedJavaType;
@@ -377,26 +381,27 @@ public class SubstrateAllocationSnippets extends AllocationSnippets {
     /** Foreign call: {@link #SLOW_PATH_HUB_OR_UNSAFE_INSTANTIATE_ERROR}. */
     @SubstrateForeignCallTarget(stubCallingConvention = true)
     private static DynamicHub slowPathHubOrUnsafeInstantiationError(DynamicHub hub) throws InstantiationException {
+        validateUnsafeInstanceAllocationHub(hub);
+        return hub;
+    }
+
+    public static void validateUnsafeInstanceAllocationHub(DynamicHub hub) throws InstantiationException {
         if (hub == null) {
             throw new NullPointerException("Allocation type is null.");
         } else if (!hub.isInstanceClass() || LayoutEncoding.isSpecial(hub.getLayoutEncoding())) {
             throw new InstantiationException("Can only allocate instance objects for concrete classes: " + DynamicHub.toClass(hub).getTypeName());
         } else if (LayoutEncoding.isHybrid(hub.getLayoutEncoding())) {
             throw new InstantiationException("Cannot allocate objects of special hybrid types: " + DynamicHub.toClass(hub).getTypeName());
-        } else {
-            if (hub.canUnsafeInstantiateAsInstanceSlowPath()) {
-                return hub;
-            } else {
-                Class<?> clazz = DynamicHub.toClass(hub);
-                if (FutureDefaultsOptions.exactReflection()) {
-                    throw MissingReflectionRegistrationUtils.reportUnsafeAllocation(clazz);
-                }
-                if (MissingRegistrationUtils.throwMissingRegistrationErrors()) {
-                    MissingReflectionRegistrationUtils.reportUnsafeAllocation(clazz);
-                }
-                throw new IllegalArgumentException("Type " + clazz.getTypeName() + " is instantiated reflectively but was never registered." +
-                                " Register the type by adding \"unsafeAllocated\" for the type in " + ConfigurationFile.REFLECTION.getFileName() + ".");
+        } else if (!hub.canUnsafeInstantiateAsInstanceSlowPath()) {
+            Class<?> clazz = DynamicHub.toClass(hub);
+            if (FutureDefaultsOptions.exactReflection()) {
+                throw MissingReflectionRegistrationUtils.reportUnsafeAllocation(clazz);
             }
+            if (MissingRegistrationUtils.throwMissingRegistrationErrors()) {
+                MissingReflectionRegistrationUtils.reportUnsafeAllocation(clazz);
+            }
+            throw new IllegalArgumentException("Type " + clazz.getTypeName() + " is instantiated reflectively but was never registered." +
+                            " Register the type by adding \"unsafeAllocated\" for the type in " + ConfigurationFile.REFLECTION.getFileName() + ".");
         }
     }
 
@@ -770,13 +775,18 @@ public class SubstrateAllocationSnippets extends AllocationSnippets {
             lowerings.put(NewInstanceNode.class, new NewInstanceLowering());
             lowerings.put(NewInstanceWithExceptionNode.class, new NewInstanceLowering());
 
-            lowerings.put(NewArrayNode.class, new NewArrayLowering());
-            lowerings.put(NewArrayWithExceptionNode.class, new NewArrayLowering());
+            NewArrayLowering newArrayLowering = new NewArrayLowering();
+            lowerings.put(NewArrayNode.class, newArrayLowering);
+            lowerings.put(NewArrayWithExceptionNode.class, newArrayLowering);
+            lowerings.put(LoweredNewArrayNode.class, newArrayLowering);
 
             lowerings.put(DynamicNewInstanceNode.class, new DynamicNewInstanceLowering());
             lowerings.put(DynamicNewInstanceWithExceptionNode.class, new DynamicNewInstanceWithExceptionLowering());
 
-            lowerings.put(DynamicNewArrayNode.class, new DynamicNewArrayLowering());
+            DynamicNewArrayLowering dynamicNewArrayLowering = new DynamicNewArrayLowering();
+            lowerings.put(DynamicNewArrayNode.class, dynamicNewArrayLowering);
+            lowerings.put(LoweredDynamicNewObjectArrayNode.class, dynamicNewArrayLowering);
+            lowerings.put(LoweredDynamicNewUnknownArrayNode.class, dynamicNewArrayLowering);
             lowerings.put(DynamicNewArrayWithExceptionNode.class, new DynamicNewArrayWithExceptionLowering());
 
             lowerings.put(NewMultiArrayNode.class, new NewMultiArrayLowering());
@@ -844,6 +854,11 @@ public class SubstrateAllocationSnippets extends AllocationSnippets {
             return !GraalOptions.ReduceCodeSize.getValue(graph.getOptions());
         }
 
+        public static boolean canUseOptimizedFilling(StructuredGraph graph, LoweringTool tool) {
+            /* Economy graphs fix reads in the high tier and have no vector lowering phase. */
+            return graph.isBeforeStage(StageFlag.FIXED_READS) && tool.getLowerer().supportsOptimizedFilling(graph.getOptions());
+        }
+
         private final class NewInstanceLowering implements NodeLoweringProvider<FixedNode> {
             @Override
             public void lower(FixedNode node, LoweringTool tool) {
@@ -870,7 +885,7 @@ public class SubstrateAllocationSnippets extends AllocationSnippets {
                     throw VMError.shouldNotReachHereUnexpectedInput(node);
                 }
 
-                DynamicHub hub = ensureMarkedAsInstantiated(DynamicHubProvider.getHub(type));
+                DynamicHub hub = ensureMarkedAsInstantiated(DynamicHubUtils.getHub(type));
                 long size = LayoutEncoding.getPureInstanceAllocationSize(hub.getLayoutEncoding()).rawValue();
                 Arguments args;
 
@@ -905,7 +920,7 @@ public class SubstrateAllocationSnippets extends AllocationSnippets {
 
                 SharedType instanceClass = (SharedType) node.instanceClass();
                 ValueNode length = node.length();
-                DynamicHub hub = DynamicHubProvider.getHub(instanceClass);
+                DynamicHub hub = DynamicHubUtils.getHub(instanceClass);
                 int layoutEncoding = hub.getLayoutEncoding();
                 int arrayBaseOffset = LayoutEncoding.getArrayBaseOffsetAsInt(layoutEncoding);
                 int log2ElementSize = LayoutEncoding.getArrayIndexShift(layoutEncoding);
@@ -955,7 +970,7 @@ public class SubstrateAllocationSnippets extends AllocationSnippets {
                     throw VMError.shouldNotReachHereUnexpectedInput(node);
                 }
 
-                DynamicHub hub = ensureMarkedAsInstantiated(DynamicHubProvider.getHub(type));
+                DynamicHub hub = ensureMarkedAsInstantiated(DynamicHubUtils.getHub(type));
                 int layoutEncoding = hub.getLayoutEncoding();
                 int arrayBaseOffset = getArrayBaseOffset(layoutEncoding);
                 int log2ElementSize = LayoutEncoding.getArrayIndexShift(layoutEncoding);
@@ -979,7 +994,7 @@ public class SubstrateAllocationSnippets extends AllocationSnippets {
                 args.add("emitMemoryBarrier", emitMemoryBarrier);
                 args.add("maybeUnroll", length.isConstant());
                 args.add("supportsBulkZeroing", tool.getLowerer().supportsBulkZeroingOfEden());
-                args.add("supportsOptimizedFilling", tool.getLowerer().supportsOptimizedFilling(graph.getOptions()));
+                args.add("supportsOptimizedFilling", canUseOptimizedFilling(graph, tool));
                 args.add("profilingData", getProfilingData(node, type));
                 args.add("withException", withException);
 
@@ -1002,7 +1017,7 @@ public class SubstrateAllocationSnippets extends AllocationSnippets {
                 }
 
                 SharedType type = (SharedType) node.type();
-                ConstantNode hubConstant = ConstantNode.forConstant(snippetReflection.forObject(DynamicHubProvider.getHub(type)), tool.getMetaAccess(), graph);
+                ConstantNode hubConstant = ConstantNode.forConstant(snippetReflection.forObject(DynamicHubUtils.getHub(type)), tool.getMetaAccess(), graph);
 
                 Arguments args = new Arguments(newmultiarray, graph, tool.getLoweringStage());
                 args.add("hub", hubConstant);
@@ -1029,7 +1044,7 @@ public class SubstrateAllocationSnippets extends AllocationSnippets {
                 }
 
                 SharedType type = (SharedType) node.type();
-                ConstantNode hubConstant = ConstantNode.forConstant(snippetReflection.forObject(DynamicHubProvider.getHub(type)), tool.getMetaAccess(), graph);
+                ConstantNode hubConstant = ConstantNode.forConstant(snippetReflection.forObject(DynamicHubUtils.getHub(type)), tool.getMetaAccess(), graph);
 
                 Arguments args = new Arguments(newmultiarray, graph, tool.getLoweringStage());
                 args.add("hub", hubConstant);
@@ -1096,7 +1111,7 @@ public class SubstrateAllocationSnippets extends AllocationSnippets {
                 args.add("fillContents", FillContent.fromBoolean(node.fillContents()));
                 args.add("emitMemoryBarrier", node.emitMemoryBarrier());
                 args.add("supportsBulkZeroing", tool.getLowerer().supportsBulkZeroingOfEden());
-                args.add("supportsOptimizedFilling", tool.getLowerer().supportsOptimizedFilling(graph.getOptions()));
+                args.add("supportsOptimizedFilling", canUseOptimizedFilling(graph, tool));
                 args.add("withException", false);
                 args.add("profilingData", getProfilingData(node, null));
 
@@ -1119,7 +1134,7 @@ public class SubstrateAllocationSnippets extends AllocationSnippets {
                 args.add("fillContents", FillContent.fromBoolean(node.fillContents()));
                 args.add("emitMemoryBarrier", true/* barriers */);
                 args.add("supportsBulkZeroing", tool.getLowerer().supportsBulkZeroingOfEden());
-                args.add("supportsOptimizedFilling", tool.getLowerer().supportsOptimizedFilling(graph.getOptions()));
+                args.add("supportsOptimizedFilling", canUseOptimizedFilling(graph, tool));
                 args.add("withException", true);
                 args.add("profilingData", getProfilingData(node, null));
 
@@ -1159,7 +1174,7 @@ public class SubstrateAllocationSnippets extends AllocationSnippets {
                 args.add("emitMemoryBarrier", node.emitMemoryBarrier());
                 args.add("maybeUnroll", node.getArrayLength().isConstant());
                 args.add("supportsBulkZeroing", tool.getLowerer().supportsBulkZeroingOfEden());
-                args.add("supportsOptimizedFilling", tool.getLowerer().supportsOptimizedFilling(graph.getOptions()));
+                args.add("supportsOptimizedFilling", canUseOptimizedFilling(graph, tool));
                 args.add("profilingData", getProfilingData(node, node.getKnownInstanceType()));
 
                 template(tool, node, args).instantiate(tool.getMetaAccess(), node, SnippetTemplate.DEFAULT_REPLACER, args);

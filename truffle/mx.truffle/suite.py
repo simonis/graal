@@ -317,6 +317,20 @@ suite = {
       "graalCompilerSourceEdition": "ignore",
     },
 
+    "com.oracle.truffle.polyglot.jdk22" : {
+      "subDir" : "src",
+      "sourceDirs" : ["src"],
+      "dependencies" : [
+      ],
+      "overlayTarget" : "com.oracle.truffle.polyglot",
+      "checkPackagePrefix" : "false",
+      "multiReleaseJarVersion" : "22",
+      "checkstyle" : "com.oracle.truffle.api",
+      "javaCompliance" : "22+",
+      "workingSets" : "API,Truffle",
+      "graalCompilerSourceEdition": "ignore",
+    },
+
     "com.oracle.truffle.runtime" : {
       "subDir" : "src",
       "sourceDirs" : ["src"],
@@ -742,6 +756,7 @@ suite = {
       "sourceDirs" : ["src"],
       "dependencies" : [
         "TRUFFLE_API",
+        "com.oracle.truffle.api.test",
         "mx:JUNIT",
         "TRUFFLE_JCODINGS",
       ],
@@ -774,6 +789,8 @@ suite = {
         "TRUFFLE_TEST",
       ],
       "requires" : [
+        "java.management",
+        "jdk.management",
         "jdk.unsupported", # sun.misc.Unsafe
       ],
       "checkstyle" : "com.oracle.truffle.api",

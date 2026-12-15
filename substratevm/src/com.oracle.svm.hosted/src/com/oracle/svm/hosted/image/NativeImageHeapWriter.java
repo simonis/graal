@@ -45,12 +45,12 @@ import com.oracle.objectfile.ObjectFile;
 import com.oracle.svm.core.StaticFieldsSupport;
 import com.oracle.svm.core.SubstrateOptions;
 import com.oracle.svm.core.SubstrateTarget;
+import com.oracle.svm.guest.staging.core.hub.DynamicHub;
 import com.oracle.svm.shared.config.ObjectLayout;
 import com.oracle.svm.core.config.ObjectLayoutCompilerSupport;
 import com.oracle.svm.core.graal.code.CGlobalDataBasePointer;
-import com.oracle.svm.core.heap.Heap;
-import com.oracle.svm.core.heap.ObjectHeader;
-import com.oracle.svm.core.hub.DynamicHub;
+import com.oracle.svm.guest.staging.core.heap.Heap;
+import com.oracle.svm.guest.staging.core.heap.ObjectHeader;
 import com.oracle.svm.core.identityhashcode.IdentityHashCodeSupport;
 import com.oracle.svm.core.image.ImageHeapLayoutInfo;
 import com.oracle.svm.core.imagelayer.ImageLayerBuildingSupport;
@@ -140,6 +140,7 @@ public final class NativeImageHeapWriter {
             writeStaticFields(buffer, watchdog);
 
             heap.getLayouter().writeMetadata(buffer.getByteBuffer(), 0);
+            heap.clearWriteHeapState();
         }
         return sectionOffsetOfARelocatablePointer;
     }
@@ -231,8 +232,7 @@ public final class NativeImageHeapWriter {
             ObjectInfo targetInfo = heap.getConstantInfo(target);
             verifyTargetDidNotChange(target, reason, targetInfo);
             if (usesHeapBase) {
-                int shift = compressEncoding.getShift();
-                writeReferenceValue(buffer, index, targetInfo.getOffset() >>> shift);
+                writeHeapRelativeReference(buffer, index, targetInfo.getOffset(), compressEncoding);
             } else {
                 addDirectRelocationWithoutAddend(buffer, index, referenceSize(), target);
             }
@@ -380,8 +380,13 @@ public final class NativeImageHeapWriter {
         }
     }
 
-    private void writeReferenceValue(RelocatableBuffer buffer, int index, long value) {
-        writeValue(buffer, index, value, referenceSize());
+    public static void writeHeapRelativeReference(RelocatableBuffer buffer, int index, long heapOffset, CompressEncoding compressEncoding) {
+        int shift = compressEncoding.getShift();
+        long encodedReference = heapOffset >>> shift;
+        if ((encodedReference << shift) != heapOffset) {
+            throw shouldNotReachHere("Reference compression shift discards non-zero bits: " + Long.toHexString(heapOffset));
+        }
+        writeValue(buffer, index, encodedReference, ObjectLayout.singleton().getReferenceSize());
     }
 
     private static void writeValue(RelocatableBuffer buffer, int index, long value, int size) {

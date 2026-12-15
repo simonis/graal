@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2012, 2023, Oracle and/or its affiliates. All rights reserved.
+ * Copyright (c) 2012, 2026, Oracle and/or its affiliates. All rights reserved.
  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
  *
  * This code is free software; you can redistribute it and/or modify it
@@ -31,7 +31,6 @@ import static jdk.graal.compiler.nodes.extended.BranchProbabilityNode.probabilit
 import static jdk.vm.ci.meta.DeoptimizationAction.InvalidateReprofile;
 import static jdk.vm.ci.meta.DeoptimizationReason.NullCheckException;
 
-import java.lang.reflect.Field;
 import java.util.Map;
 import java.util.Objects;
 
@@ -41,15 +40,16 @@ import org.graalvm.word.impl.BarrieredAccess;
 import com.oracle.svm.core.SubstrateOptions;
 import com.oracle.svm.core.graal.snippets.NodeLoweringProvider;
 import com.oracle.svm.core.graal.snippets.SubstrateTemplates;
-import com.oracle.svm.core.hub.DynamicHub;
-import com.oracle.svm.core.hub.DynamicHubCompanion;
-import com.oracle.svm.core.hub.DynamicHubProvider;
+import com.oracle.svm.guest.staging.core.hub.DynamicHub;
+import com.oracle.svm.core.hub.DynamicHubUtils;
+import com.oracle.svm.guest.staging.core.hub.DynamicHubCompanion;
 import com.oracle.svm.jvmci.shared.meta.SharedMethod;
 import com.oracle.svm.jvmci.shared.meta.SharedType;
 import com.oracle.svm.core.snippets.SnippetRuntime;
 import com.oracle.svm.core.snippets.SnippetRuntime.SubstrateForeignCallDescriptor;
-import com.oracle.svm.shared.util.ReflectionUtil;
+import com.oracle.svm.shared.util.SubstrateUtil;
 import com.oracle.svm.shared.util.VMError;
+import com.oracle.svm.util.JVMCIReflectionUtil;
 
 import jdk.graal.compiler.api.replacements.Snippet;
 import jdk.graal.compiler.core.common.spi.ForeignCallDescriptor;
@@ -161,25 +161,42 @@ public class MonitorSnippets extends SubstrateTemplates implements Snippets {
      * never object replacing it any more.
      */
     private static final class MonitorOffsetFieldAccess {
-        private final Object monitorOffsetField;
+        private final ResolvedJavaField monitorOffsetField;
+        private volatile ResolvedJavaField runtimeMonitorOffsetField;
 
-        private MonitorOffsetFieldAccess(Object monitorOffsetField) {
+        private MonitorOffsetFieldAccess(ResolvedJavaField monitorOffsetField) {
             this.monitorOffsetField = monitorOffsetField;
         }
 
         static MonitorOffsetFieldAccess create(Providers providers) {
-            Field javaField = ReflectionUtil.lookupField(DynamicHub.class, "monitorOffset");
             if (SubstrateOptions.useRistretto()) {
-                return new MonitorOffsetFieldAccess(javaField);
+                return new MonitorOffsetFieldAccess(null);
             }
-            return new MonitorOffsetFieldAccess(providers.getMetaAccess().lookupJavaField(javaField));
+            ResolvedJavaField resolvedField = JVMCIReflectionUtil.getUniqueDeclaredField(providers.getMetaAccess(), DynamicHub.class, "monitorOffset");
+            return new MonitorOffsetFieldAccess(resolvedField);
         }
 
         ResolvedJavaField resolve(MetaAccessProvider metaAccess) {
-            if (monitorOffsetField instanceof ResolvedJavaField resolvedJavaField) {
-                return resolvedJavaField;
+            if (SubstrateOptions.useRistretto()) {
+                ResolvedJavaType hubType = metaAccess.lookupJavaType(DynamicHub.class);
+                // Do not retain hosted field metadata in the runtime cache.
+                if (!SubstrateUtil.HOSTED) {
+                    ResolvedJavaField cached = runtimeMonitorOffsetField;
+                    if (cached != null && cached.getDeclaringClass().equals(hubType)) {
+                        return cached;
+                    }
+                }
+                for (ResolvedJavaField field : hubType.getInstanceFields(false)) {
+                    if (field.getName().equals("monitorOffset")) {
+                        if (!SubstrateUtil.HOSTED) {
+                            runtimeMonitorOffsetField = field;
+                        }
+                        return field;
+                    }
+                }
+                throw VMError.shouldNotReachHere("Missing DynamicHub.monitorOffset field");
             }
-            return metaAccess.lookupJavaField((Field) monitorOffsetField);
+            return monitorOffsetField;
         }
     }
 
@@ -239,7 +256,7 @@ public class MonitorSnippets extends SubstrateTemplates implements Snippets {
                      */
                     ResolvedJavaType constantType = tool.getConstantReflection().asJavaType(node.object().asJavaConstant());
                     if (constantType != null) {
-                        DynamicHubCompanion replacedObject = DynamicHubProvider.getHub((SharedType) constantType).getCompanion();
+                        DynamicHubCompanion replacedObject = DynamicHubUtils.getHub((SharedType) constantType).getCompanion();
                         /*
                          * For wrapping the replaced object, we can use the
                          * SnippetReflectionProvider because all DynamicHubCompanion objects are in
@@ -249,7 +266,7 @@ public class MonitorSnippets extends SubstrateTemplates implements Snippets {
                     }
                 }
 
-                ValueNode hub = node.graph().addOrUnique(LoadHubNode.create(node.object(), tool.getStampProvider(), tool.getMetaAccess(), tool.getConstantReflection()));
+                ValueNode hub = node.graph().addOrUnique(LoadHubNode.create(node.object(), tool));
 
                 ResolvedJavaField effectiveMonitorOffsetField = monitorOffsetFieldAccess.resolve(tool.getMetaAccess());
 

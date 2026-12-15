@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2013, 2025, Oracle and/or its affiliates. All rights reserved.
+ * Copyright (c) 2013, 2026, Oracle and/or its affiliates. All rights reserved.
  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
  *
  * This code is free software; you can redistribute it and/or modify it
@@ -43,6 +43,7 @@ import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 import org.graalvm.collections.EconomicSet;
 import org.graalvm.nativeimage.ImageSingletons;
@@ -82,9 +83,7 @@ import com.oracle.svm.core.feature.InternalFeature;
 import com.oracle.svm.core.feature.JVMCIFeatureAccess;
 import com.oracle.svm.core.graal.meta.RuntimeConfiguration;
 import com.oracle.svm.core.image.ImageHeapLayoutInfo;
-import com.oracle.svm.jvmci.shared.meta.SharedField;
-import com.oracle.svm.jvmci.shared.meta.SharedMethod;
-import com.oracle.svm.jvmci.shared.meta.SharedType;
+import com.oracle.svm.core.snippets.SnippetRuntime.SubstrateForeignCallDescriptor;
 import com.oracle.svm.core.util.UserError;
 import com.oracle.svm.guest.staging.layered.LayeredFieldValueTransformer;
 import com.oracle.svm.hosted.ameta.FieldValueInterceptionSupport;
@@ -92,13 +91,14 @@ import com.oracle.svm.hosted.analysis.Inflation;
 import com.oracle.svm.hosted.bootstrap.BootstrapMethodConfiguration;
 import com.oracle.svm.hosted.c.NativeLibraries;
 import com.oracle.svm.hosted.code.CompileQueue.CompileTask;
-import com.oracle.svm.hosted.dynamicaccess.JVMCIJNIAccessImpl;
 import com.oracle.svm.hosted.dynamicaccess.JVMCIForeignAccessImpl;
+import com.oracle.svm.hosted.dynamicaccess.JVMCIJNIAccessImpl;
 import com.oracle.svm.hosted.dynamicaccess.JVMCIReflectiveAccessImpl;
 import com.oracle.svm.hosted.image.AbstractImage;
 import com.oracle.svm.hosted.image.AbstractImage.NativeImageKind;
 import com.oracle.svm.hosted.image.NativeImageCodeCache;
 import com.oracle.svm.hosted.image.NativeImageHeap;
+import com.oracle.svm.hosted.imagelayer.SVMImageLayerLoader;
 import com.oracle.svm.hosted.meta.HostedField;
 import com.oracle.svm.hosted.meta.HostedMetaAccess;
 import com.oracle.svm.hosted.meta.HostedMethod;
@@ -106,17 +106,21 @@ import com.oracle.svm.hosted.meta.HostedType;
 import com.oracle.svm.hosted.meta.HostedUniverse;
 import com.oracle.svm.hosted.option.HostedOptionProvider;
 import com.oracle.svm.hosted.reflect.ReflectionDataBuilder;
+import com.oracle.svm.jvmci.shared.meta.SharedField;
+import com.oracle.svm.jvmci.shared.meta.SharedMethod;
+import com.oracle.svm.jvmci.shared.meta.SharedType;
 import com.oracle.svm.shared.util.ReflectionUtil;
 import com.oracle.svm.shared.util.VMError;
 import com.oracle.svm.util.GuestAccess;
 import com.oracle.svm.util.GuestAnnotationAccess;
 import com.oracle.svm.util.GuestInvoked;
+import com.oracle.svm.util.GuestType;
 import com.oracle.svm.util.JVMCIFieldValueTransformer;
 import com.oracle.svm.util.OriginalClassProvider;
 import com.oracle.svm.util.OriginalFieldProvider;
 import com.oracle.svm.util.OriginalMethodProvider;
-import com.oracle.svm.util.dynamicaccess.JVMCIJNIAccess;
 import com.oracle.svm.util.dynamicaccess.JVMCIForeignAccess;
+import com.oracle.svm.util.dynamicaccess.JVMCIJNIAccess;
 import com.oracle.svm.util.dynamicaccess.JVMCIReflectiveAccess;
 import com.oracle.svm.util.dynamicaccess.JVMCIResourceAccess;
 import com.oracle.svm.util.dynamicaccess.JVMCIRuntimeReflection;
@@ -351,44 +355,64 @@ public class FeatureImpl {
             return method instanceof AnalysisMethod aMethod ? aMethod : getUniverse().lookup(method);
         }
 
+        private SVMImageLayerLoader previousLayer() {
+            return (SVMImageLayerLoader) getUniverse().getImageLayerLoader();
+        }
+
+        /* Scalar reachability queries only inspect existing analysis elements and the snapshot. */
         public boolean isReachable(Class<?> clazz) {
-            return isReachable(getMetaAccess().lookupJavaType(clazz));
+            return isReachable(getMetaAccess().getWrapped().lookupJavaType(clazz));
         }
 
         public boolean isReachable(ResolvedJavaType type) {
-            return asAnalysisType(type).isReachable();
+            AnalysisType current = type instanceof AnalysisType analysisType ? analysisType : getUniverse().optionalLookup(type);
+            if (current != null && current.isReachable()) {
+                return true;
+            }
+            SVMImageLayerLoader previous = previousLayer();
+            return previous != null && previous.isReachableInPreviousLayer(type);
         }
 
         public boolean isReachable(AnalysisType type) {
-            return type.isReachable();
+            return isReachable((ResolvedJavaType) type);
         }
 
         public boolean isReachable(Field field) {
-            return isReachable(getMetaAccess().lookupJavaField(field));
+            return isReachable(getMetaAccess().getWrapped().lookupJavaField(field));
         }
 
         public boolean isReachable(ResolvedJavaField field) {
-            return asAnalysisField(field).isAccessed();
+            AnalysisField current = field instanceof AnalysisField analysisField ? analysisField : getUniverse().optionalLookup(field);
+            if (current != null && current.isAccessed()) {
+                return true;
+            }
+            SVMImageLayerLoader previous = previousLayer();
+            return previous != null && previous.isReachableInPreviousLayer(field);
         }
 
         public boolean isReachable(AnalysisField field) {
-            return field.isAccessed();
+            return isReachable((ResolvedJavaField) field);
         }
 
         public boolean isReachable(Executable method) {
-            return isReachable(getMetaAccess().lookupJavaMethod(method));
+            return isReachable(getMetaAccess().getWrapped().lookupJavaMethod(method));
         }
 
         public boolean isReachable(ResolvedJavaMethod method) {
-            return asAnalysisMethod(method).isReachable();
+            AnalysisMethod current = method instanceof AnalysisMethod analysisMethod ? analysisMethod : getUniverse().optionalLookup(method);
+            if (current != null && current.isReachable()) {
+                return true;
+            }
+            SVMImageLayerLoader previous = previousLayer();
+            return previous != null && previous.isReachableInPreviousLayer(current != null ? current : method);
         }
 
         public boolean isReachable(AnalysisMethod method) {
-            return method.isReachable();
+            return isReachable((ResolvedJavaMethod) method);
         }
 
         public Set<Class<?>> reachableSubtypes(Class<?> baseClass) {
-            return reachableSubtypes(getMetaAccess().lookupJavaType(baseClass)).toHashSet().stream()
+            return reachableSubtypesWithHostType(getMetaAccess().lookupJavaType(baseClass))
                             .map(OriginalClassProvider::getJavaClass).collect(Collectors.toCollection(HashSet::new));
         }
 
@@ -398,6 +422,15 @@ public class FeatureImpl {
 
         public Set<ResolvedJavaType> reachableSubtypes(ResolvedJavaType baseType) {
             return new LinkedHashSet<>(reachableSubtypes(asAnalysisType(baseType)).toHashSet());
+        }
+
+        private Stream<AnalysisType> reachableSubtypesWithHostType(ResolvedJavaType baseType) {
+            /*
+             * Base-layer placeholders have no corresponding Class in the current layer.
+             * OriginalClassProvider would map them to Object.class. The general JVMCI query
+             * preserves their analysis identity and does not need this filter.
+             */
+            return reachableSubtypes(asAnalysisType(baseType)).toHashSet().stream().filter(AnalysisType::isBackedByHostType);
         }
 
         public Set<Executable> reachableMethodOverrides(Executable baseMethod) {
@@ -422,18 +455,13 @@ public class FeatureImpl {
          * @return a {@link JavaConstant} representing the guest {@code Set<Class<?>>} of reachable subtypes
          */
         @GuestInvoked
-        public JavaConstant reachableSubtypesAsSet(JavaConstant baseClass) {
+        public @GuestType(Set.class) JavaConstant reachableSubtypesAsSet(@GuestType(Class.class) JavaConstant baseClass) {
             GuestAccess guestAccess = GuestAccess.get();
             ResolvedJavaType baseType = guestAccess.getProviders().getConstantReflection().asJavaType(baseClass);
             if (baseType == null) {
                 throw UserError.abort("Guest reachable-subtype query requires a Class object");
             }
-            Set<ResolvedJavaType> types = reachableSubtypes(baseType);
-            JavaConstant[] classes = new JavaConstant[types.size()];
-            int index = 0;
-            for (ResolvedJavaType type : types) {
-                classes[index++] = guestClassConstant(guestAccess, type);
-            }
+            JavaConstant[] classes = reachableSubtypesWithHostType(baseType).map(type -> guestClassConstant(guestAccess, type)).toArray(JavaConstant[]::new);
             return guestSetConstant(guestAccess, classes);
         }
 
@@ -445,7 +473,7 @@ public class FeatureImpl {
          * @return a {@link JavaConstant} representing the guest {@code Set<Executable>} of reachable overrides
          */
         @GuestInvoked
-        public JavaConstant reachableMethodOverridesAsSet(JavaConstant baseMethod) {
+        public @GuestType(Set.class) JavaConstant reachableMethodOverridesAsSet(@GuestType(Executable.class) JavaConstant baseMethod) {
             GuestAccess guestAccess = GuestAccess.get();
             ResolvedJavaMethod method = guestAccess.asResolvedJavaMethod(baseMethod);
             if (method == null) {
@@ -480,6 +508,10 @@ public class FeatureImpl {
         private static JavaConstant guestExecutableConstant(GuestAccess guestAccess, ResolvedJavaMethod method) {
             ResolvedJavaMethod guestMethod = OriginalMethodProvider.getOriginalMethod(method);
             return guestMethod == null ? null : guestAccess.asExecutableConstant(guestMethod);
+        }
+
+        public void rescanConstant(JavaConstant constant, ScanReason reason) {
+            getUniverse().getHeapScanner().rescanConstant(constant, reason);
         }
 
         public void rescanObject(Object obj, ScanReason reason) {
@@ -542,7 +574,7 @@ public class FeatureImpl {
          * @see org.graalvm.nativeimage.hosted.Feature.DuringSetupAccess#registerObjectReplacer(Function)
          */
         @GuestInvoked
-        public void registerObjectReplacer(JavaConstant replacer) {
+        public void registerObjectReplacer(@GuestType(Function.class) JavaConstant replacer) {
             if (replacer == null || replacer.isNull()) {
                 throw UserError.abort("'registerObjectReplacer' called with a null replacer");
             }
@@ -619,7 +651,7 @@ public class FeatureImpl {
          * @see org.graalvm.nativeimage.hosted.Feature.DuringSetupAccess#registerObjectReachabilityHandler(Consumer, Class)
          */
         @GuestInvoked
-        public void registerObjectReachabilityHandler(JavaConstant callback, ResolvedJavaType type) {
+        public void registerObjectReachabilityHandler(@GuestType(Consumer.class) JavaConstant callback, ResolvedJavaType type) {
             if (callback == null || callback.isNull()) {
                 throw UserError.abort("'registerObjectReachabilityHandler' called with a null callback");
             }
@@ -783,6 +815,14 @@ public class FeatureImpl {
             return aField.registerAsUnsafeAccessed(reason);
         }
 
+        public void registerForeignCallRoots(SubstrateForeignCallDescriptor[] descriptors, String reason) {
+            AnalysisMetaAccess metaAccess = getMetaAccess();
+            for (SubstrateForeignCallDescriptor descriptor : descriptors) {
+                AnalysisMethod method = (AnalysisMethod) descriptor.findMethod(metaAccess);
+                registerAsRoot(method, true, reason);
+            }
+        }
+
         public void registerAsRoot(Executable method, boolean invokeSpecial, String reason, MethodVariant.MethodVariantKey... otherRoots) {
             bb.addRootMethod(method, invokeSpecial, reason, otherRoots);
         }
@@ -860,7 +900,12 @@ public class FeatureImpl {
         @Override
         public void registerMethodOverrideReachabilityHandler(BiConsumer<DuringAnalysisAccess, Executable> callback, Executable baseMethod) {
             AnalysisMethod baseAnalysisMethod = getMetaAccess().lookupJavaMethod(baseMethod);
-            MethodOverrideReachableNotification notification = new MethodOverrideReachableNotification(callback);
+            MethodOverrideReachableNotification notification = new MethodOverrideReachableNotification((access, method) -> {
+                Executable executable = method.getJavaMethod();
+                if (executable != null) {
+                    callback.accept(access, executable);
+                }
+            });
             baseAnalysisMethod.registerOverrideReachabilityNotification(notification);
 
             /*
@@ -876,9 +921,7 @@ public class FeatureImpl {
         @Override
         public void registerMethodOverrideReachabilityHandler(BiConsumer<JVMCIFeatureAccess.DuringAnalysisAccess, ResolvedJavaMethod> callback, ResolvedJavaMethod baseMethod) {
             AnalysisMethod baseAnalysisMethod = asAnalysisMethod(baseMethod);
-            // TODO GR-76812: make the notification payload expose JVMCI metadata directly.
-            MethodOverrideReachableNotification notification = new MethodOverrideReachableNotification((access, executable) -> callback.accept((JVMCIFeatureAccess.DuringAnalysisAccess) access,
-                            getMetaAccess().lookupJavaMethod(executable)));
+            MethodOverrideReachableNotification notification = new MethodOverrideReachableNotification((access, method) -> callback.accept((JVMCIFeatureAccess.DuringAnalysisAccess) access, method));
             baseAnalysisMethod.registerOverrideReachabilityNotification(notification);
 
             for (AnalysisMethod override : reachableMethodOverrides(baseAnalysisMethod)) {
@@ -889,7 +932,16 @@ public class FeatureImpl {
         @Override
         public void registerSubtypeReachabilityHandler(BiConsumer<DuringAnalysisAccess, Class<?>> callback, Class<?> baseClass) {
             AnalysisType baseType = getMetaAccess().lookupJavaType(baseClass);
-            SubtypeReachableNotification notification = new SubtypeReachableNotification(callback);
+            SubtypeReachableNotification notification = new SubtypeReachableNotification((access, type) -> {
+                /*
+                 * A placeholder for a hidden type from a shared layer has no Class in this build.
+                 * OriginalClassProvider maps it to Object.class, which would report spurious,
+                 * duplicate notifications instead of the actual reachable subtype.
+                 */
+                if (type.isBackedByHostType()) {
+                    callback.accept(access, OriginalClassProvider.getJavaClass(type));
+                }
+            });
             baseType.registerSubtypeReachabilityNotification(notification);
 
             /*
@@ -904,9 +956,7 @@ public class FeatureImpl {
         @Override
         public void registerSubtypeReachabilityHandler(BiConsumer<JVMCIFeatureAccess.DuringAnalysisAccess, ResolvedJavaType> callback, ResolvedJavaType baseType) {
             AnalysisType baseAnalysisType = asAnalysisType(baseType);
-            // TODO GR-76812: make the notification payload expose JVMCI metadata directly.
-            SubtypeReachableNotification notification = new SubtypeReachableNotification((access, clazz) -> callback.accept((JVMCIFeatureAccess.DuringAnalysisAccess) access,
-                            getMetaAccess().lookupJavaType(clazz)));
+            SubtypeReachableNotification notification = new SubtypeReachableNotification((access, type) -> callback.accept((JVMCIFeatureAccess.DuringAnalysisAccess) access, type));
             baseAnalysisType.registerSubtypeReachabilityNotification(notification);
 
             for (AnalysisType subtype : reachableSubtypes(baseAnalysisType)) {
@@ -957,7 +1007,7 @@ public class FeatureImpl {
          * @see org.graalvm.nativeimage.hosted.Feature.BeforeAnalysisAccess#registerFieldValueTransformer(java.lang.reflect.Field, FieldValueTransformer)
          */
         @GuestInvoked
-        public void registerFieldValueTransformer(ResolvedJavaField field, JavaConstant transformer) {
+        public void registerFieldValueTransformer(ResolvedJavaField field, @GuestType(FieldValueTransformer.class) JavaConstant transformer) {
             registerFieldValueTransformer(field, FieldValueInterceptionSupport.WrappedFieldValueTransformer.create(transformer));
         }
 
@@ -971,7 +1021,7 @@ public class FeatureImpl {
          * @see org.graalvm.nativeimage.hosted.Feature.BeforeAnalysisAccess#registerReachabilityHandler(Consumer, Object...)
          */
         @GuestInvoked
-        public void registerReachabilityHandler(JavaConstant callback, JavaConstant elements) {
+        public void registerReachabilityHandler(@GuestType(Consumer.class) JavaConstant callback, @GuestType(Object[].class) JavaConstant elements) {
             if (callback == null || callback.isNull()) {
                 throw UserError.abort("'registerReachabilityHandler' called with a null callback");
             }
@@ -992,7 +1042,7 @@ public class FeatureImpl {
          *            or {@code Executable} objects
          * @return the corresponding JVMCI types, fields, and methods
          */
-        private static Object[] decodeGuestReachabilityElements(JavaConstant elements) {
+        private static Object[] decodeGuestReachabilityElements(@GuestType(Object[].class) JavaConstant elements) {
             if (elements == null || elements.isNull()) {
                 throw UserError.abort("'registerReachabilityHandler' called with null elements; expected an Object[]");
             }
@@ -1043,7 +1093,7 @@ public class FeatureImpl {
          * @see org.graalvm.nativeimage.hosted.Feature.BeforeAnalysisAccess#registerMethodOverrideReachabilityHandler(BiConsumer, Executable)
          */
         @GuestInvoked
-        public void registerMethodOverrideReachabilityHandler(JavaConstant callback, ResolvedJavaMethod baseMethod) {
+        public void registerMethodOverrideReachabilityHandler(@GuestType(BiConsumer.class) JavaConstant callback, ResolvedJavaMethod baseMethod) {
             if (callback == null || callback.isNull()) {
                 throw UserError.abort("'registerMethodOverrideReachabilityHandler' called with a null callback");
             }
@@ -1063,7 +1113,7 @@ public class FeatureImpl {
          * @see org.graalvm.nativeimage.hosted.Feature.BeforeAnalysisAccess#registerSubtypeReachabilityHandler(BiConsumer, Class)
          */
         @GuestInvoked
-        public void registerSubtypeReachabilityHandler(JavaConstant callback, ResolvedJavaType baseType) {
+        public void registerSubtypeReachabilityHandler(@GuestType(BiConsumer.class) JavaConstant callback, ResolvedJavaType baseType) {
             if (callback == null || callback.isNull()) {
                 throw UserError.abort("'registerSubtypeReachabilityHandler' called with a null callback");
             }
@@ -1083,7 +1133,7 @@ public class FeatureImpl {
          * @see org.graalvm.nativeimage.hosted.Feature.BeforeAnalysisAccess#registerClassInitializerReachabilityHandler(Consumer, Class)
          */
         @GuestInvoked
-        public void registerClassInitializerReachabilityHandler(JavaConstant callback, ResolvedJavaType type) {
+        public void registerClassInitializerReachabilityHandler(@GuestType(Consumer.class) JavaConstant callback, ResolvedJavaType type) {
             if (callback == null || callback.isNull()) {
                 throw UserError.abort("'registerClassInitializerReachabilityHandler' called with a null callback");
             }
@@ -1311,15 +1361,8 @@ public class FeatureImpl {
         public void registerAsImmutable(Object root, Predicate<Object> includeObject) {
             // GR-79002: migrate builder-side clients to JavaConstant-based registration.
             JavaConstant rootConstant = aUniverse.getHostedValuesProvider().forObject(root);
-            ImageHeapConstant imageHeapConstant = resolveImageHeapConstant(rootConstant);
-            if (imageHeapConstant == null) {
-                return;
-            }
-            heap.registerAsImmutable(imageHeapConstant, constant -> {
-                JavaConstant hostedObject = constant.getHostedObject();
-                AnalysisError.guarantee(hostedObject != null, "Cannot materialize an unbacked image heap constant: %s", constant);
-                return includeObject.test(aUniverse.getHostedValuesProvider().asObject(Object.class, hostedObject));
-            });
+            Predicate<JavaConstant> includeObjectConstant = constant -> includeObject.test(aUniverse.getHostedValuesProvider().asObject(Object.class, constant));
+            registerAsImmutable(rootConstant, includeObjectConstant);
         }
 
         @Override

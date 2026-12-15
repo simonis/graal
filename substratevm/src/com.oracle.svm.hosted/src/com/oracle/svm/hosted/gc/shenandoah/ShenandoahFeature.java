@@ -69,7 +69,7 @@ import com.oracle.svm.core.graal.snippets.SubstrateAllocationSnippets;
 import com.oracle.svm.core.heap.AllocationFeature;
 import com.oracle.svm.core.heap.BarrierSetProvider;
 import com.oracle.svm.core.heap.FillerArray;
-import com.oracle.svm.core.heap.Heap;
+import com.oracle.svm.guest.staging.core.heap.Heap;
 import com.oracle.svm.core.hub.RuntimeClassLoading;
 import com.oracle.svm.core.image.ImageHeapLayouter;
 import com.oracle.svm.core.imagelayer.ImageLayerBuildingSupport;
@@ -78,7 +78,7 @@ import com.oracle.svm.core.jfr.JfrGCNames;
 import com.oracle.svm.core.jvmstat.PerfDataFeature;
 import com.oracle.svm.core.jvmstat.PerfManager;
 import com.oracle.svm.core.metaspace.AbstractMetaspace;
-import com.oracle.svm.core.metaspace.Metaspace;
+import com.oracle.svm.guest.staging.core.metaspace.Metaspace;
 import com.oracle.svm.guest.staging.SubstrateGCOptions;
 import com.oracle.svm.guest.staging.option.RuntimeOptionKey;
 import com.oracle.svm.shared.option.SubstrateOptionKey;
@@ -137,7 +137,9 @@ public class ShenandoahFeature implements InternalFeature {
             ImageSingletons.add(Metaspace.class, new ShenandoahMetaspace());
         }
 
-        ImageSingletons.add(GCRelatedMXBeans.class, new ShenandoahRelatedMXBeans());
+        if (ImageLayerBuildingSupport.firstImageBuild()) {
+            ImageSingletons.add(GCRelatedMXBeans.class, new ShenandoahRelatedMXBeans());
+        }
     }
 
     @Override

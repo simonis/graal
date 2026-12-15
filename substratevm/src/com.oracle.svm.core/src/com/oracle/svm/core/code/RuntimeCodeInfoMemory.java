@@ -35,15 +35,17 @@ import org.graalvm.nativeimage.c.function.CodePointer;
 import org.graalvm.word.UnsignedWord;
 import org.graalvm.word.impl.Word;
 
-import com.oracle.svm.core.c.NonmovableArray;
+import com.oracle.svm.guest.staging.core.c.NonmovableArray;
 import com.oracle.svm.core.c.NonmovableArrays;
 import com.oracle.svm.core.code.CodeInfoAccess.HasInstalledCode;
 import com.oracle.svm.core.code.RuntimeCodeCache.CodeInfoVisitor;
 import com.oracle.svm.core.deopt.SubstrateInstalledCode;
-import com.oracle.svm.core.heap.Heap;
+import com.oracle.svm.guest.staging.core.heap.Heap;
 import com.oracle.svm.guest.staging.log.Log;
 import com.oracle.svm.core.nmt.NmtCategory;
 import com.oracle.svm.core.thread.VMOperation;
+import com.oracle.svm.guest.staging.core.code.CodeInfo;
+import com.oracle.svm.guest.staging.core.code.UntetheredCodeInfo;
 import com.oracle.svm.shared.Uninterruptible;
 import com.oracle.svm.shared.singletons.traits.BuiltinTraits.AllAccess;
 import com.oracle.svm.shared.singletons.traits.BuiltinTraits.NoLayeredCallbacks;
@@ -148,41 +150,27 @@ public class RuntimeCodeInfoMemory {
     }
 
     /**
-     * Accounts the current sizes of {@code info}, which may have grown since it was
-     * {@linkplain #add added}: the non-isolated code installers add the structure right after its
-     * allocation (to make it visible to the GC) and only then allocate the code memory and the
-     * metadata. Must be called before the code is installed.
+     * Brings the counters in line with the current sizes of the code info. The sizes of a
+     * runtime-compiled code info are not final when it is added (the code and data sizes are set
+     * during the installation and the metadata arrays are created even later), so the counters
+     * contain exactly the sizes that were last recorded in the code info and this method replaces
+     * them with the current ones.
      */
-    public void updateSizeCounters(CodeInfo info) {
-        assert info.isNonNull();
-        lock.lock();
-        try {
-            updateSizeCounters0(info);
-        } finally {
-            lock.unlock();
-        }
-    }
-
     @Uninterruptible(reason = "Manipulate the counters atomically with regard to GC.")
-    private void updateSizeCounters0(CodeInfo codeInfo) {
-        subtractToSizeCounters(codeInfo);
-        addToSizeCounters(codeInfo);
-    }
-
-    @Uninterruptible(reason = "Manipulate the counters atomically with regard to GC.")
-    private void addToSizeCounters(CodeInfo codeInfo) {
+    private void recountSizes(CodeInfo codeInfo, boolean codeMemoryInCurrentIsolate) {
         // must be done under this.lock
-        UnsignedWord code = CodeInfoAccess.getCodeSize(codeInfo);
-        UnsignedWord codeAndDataMemory = CodeInfoAccess.getCodeAndDataMemorySize(codeInfo);
+        UnsignedWord code = codeMemoryInCurrentIsolate ? CodeInfoAccess.getCodeSize(codeInfo) : Word.zero();
+        UnsignedWord codeAndDataMemory = codeMemoryInCurrentIsolate ? CodeInfoAccess.getCodeAndDataMemorySize(codeInfo) : Word.zero();
         UnsignedWord nativeMetadata = CodeInfoAccess.getNativeMetadataSize(codeInfo);
-        CodeInfoImpl impl = (CodeInfoImpl) codeInfo;
-        impl.setAccountedCodeSize(code);
-        impl.setAccountedCodeAndDataMemorySize(codeAndDataMemory);
-        impl.setAccountedNativeMetadataSize(nativeMetadata);
+
+        /* Subtract first because the new sizes may be smaller than the recorded sizes. */
+        subtractFromSizeCounters(codeInfo);
         codeSize = codeSize.add(code);
         codeAndDataMemorySize = codeAndDataMemorySize.add(codeAndDataMemory);
         nativeMetadataSize = nativeMetadataSize.add(nativeMetadata);
         totalSize = totalSize.add(codeAndDataMemory).add(nativeMetadata);
+        RuntimeCodeInfoAccess.setAccountedSizes(codeInfo, code, codeAndDataMemory, nativeMetadata);
+
         if (codeSize.aboveThan(peakCodeSize)) {
             peakCodeSize = codeSize;
         }
@@ -198,23 +186,39 @@ public class RuntimeCodeInfoMemory {
     }
 
     @Uninterruptible(reason = "Manipulate the counters atomically with regard to GC.")
-    private void subtractToSizeCounters(CodeInfo codeInfo) {
-        // This is done when the code info is removed the table
-        // code and data might actually have been released earlier in
-        // RuntimeCodeInfoAccess.freePartially. Subtract what was accounted (the sizes may have
-        // grown after the code info was added, see updateSizeCounters).
-        CodeInfoImpl impl = (CodeInfoImpl) codeInfo;
-        UnsignedWord code = impl.getAccountedCodeSize();
-        UnsignedWord codeAndDataMemory = impl.getAccountedCodeAndDataMemorySize();
-        UnsignedWord nativeMetadata = impl.getAccountedNativeMetadataSize();
-        codeSize = codeSize.subtract(code);
-        codeAndDataMemorySize = codeAndDataMemorySize.subtract(codeAndDataMemory);
-        nativeMetadataSize = nativeMetadataSize.subtract(nativeMetadata);
-        totalSize = totalSize.subtract(codeAndDataMemory).subtract(nativeMetadata);
-        assert codeSize.aboveOrEqual(0);
-        assert codeAndDataMemorySize.aboveOrEqual(0);
-        assert nativeMetadataSize.aboveOrEqual(0);
-        assert totalSize.aboveOrEqual(0);
+    private void subtractFromSizeCounters(CodeInfo codeInfo) {
+        // Subtract exactly what was added, including when replacing the recorded sizes.
+        UnsignedWord accountedCode = RuntimeCodeInfoAccess.getAccountedCodeSize(codeInfo);
+        UnsignedWord accountedCodeAndDataMemory = RuntimeCodeInfoAccess.getAccountedCodeAndDataMemorySize(codeInfo);
+        UnsignedWord accountedNativeMetadata = RuntimeCodeInfoAccess.getAccountedNativeMetadataSize(codeInfo);
+        assert codeSize.aboveOrEqual(accountedCode);
+        assert codeAndDataMemorySize.aboveOrEqual(accountedCodeAndDataMemory);
+        assert nativeMetadataSize.aboveOrEqual(accountedNativeMetadata);
+        assert totalSize.aboveOrEqual(accountedCodeAndDataMemory.add(accountedNativeMetadata));
+        codeSize = codeSize.subtract(accountedCode);
+        codeAndDataMemorySize = codeAndDataMemorySize.subtract(accountedCodeAndDataMemory);
+        nativeMetadataSize = nativeMetadataSize.subtract(accountedNativeMetadata);
+        totalSize = totalSize.subtract(accountedCodeAndDataMemory).subtract(accountedNativeMetadata);
+        /* The code info can be added again (client isolate), so it must not be counted anymore. */
+        RuntimeCodeInfoAccess.setAccountedSizes(codeInfo, Word.zero(), Word.zero(), Word.zero());
+    }
+
+    /**
+     * Updates the counters after the sizes of a code info that was already added have changed, i.e.,
+     * after the installation has set the final sizes and created the metadata arrays.
+     *
+     * @param codeMemoryInCurrentIsolate false when preparing code in a compiler isolate: the code
+     *            memory belongs to the client isolate, but the metadata belongs to the compiler
+     *            isolate until it is transferred
+     */
+    public void updateSizeCounters(CodeInfo info, boolean codeMemoryInCurrentIsolate) {
+        assert info.isNonNull();
+        lock.lock();
+        try {
+            recountSizes(info, codeMemoryInCurrentIsolate);
+        } finally {
+            lock.unlock();
+        }
     }
 
     public SizeCounters getSizeCounters() {
@@ -303,7 +307,6 @@ public class RuntimeCodeInfoMemory {
 
     @Uninterruptible(reason = "Manipulate hashtable atomically with regard to GC.")
     private void add0(CodeInfo info) {
-        addToSizeCounters(info);
         if (table.isNull()) {
             table = NonmovableArrays.createWordArray(32, NmtCategory.Code);
         }
@@ -324,6 +327,7 @@ public class RuntimeCodeInfoMemory {
         } while (resized);
         NonmovableArrays.setWord(table, index, info);
         count++;
+        recountSizes(info, true);
 
         assert count > 0 : "invalid counter value";
     }
@@ -368,7 +372,7 @@ public class RuntimeCodeInfoMemory {
                 count--;
                 assert count >= 0 : "invalid counter value";
                 rehashAfterUnregisterAt(index);
-                subtractToSizeCounters(info);
+                subtractFromSizeCounters(info);
                 return true;
             }
             index = nextIndex(index, length);

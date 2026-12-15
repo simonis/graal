@@ -24,6 +24,7 @@
  */
 package com.oracle.svm.hosted.code;
 
+import com.oracle.svm.guest.staging.core.hub.DynamicHub;
 import com.oracle.svm.hosted.DeleteGuestValue;
 import static com.oracle.svm.core.code.RuntimeMetadataDecoderImpl.FIRST_ERROR_INDEX;
 import static com.oracle.svm.core.code.RuntimeMetadataDecoderImpl.NULL_OBJECT;
@@ -38,6 +39,7 @@ import static com.oracle.svm.guest.staging.reflect.RuntimeMetadataDecoder.IN_HEA
 import static com.oracle.svm.guest.staging.reflect.RuntimeMetadataDecoder.NEGATIVE_FLAG_MASK;
 import static com.oracle.svm.guest.staging.reflect.RuntimeMetadataDecoder.NO_DATA;
 import static com.oracle.svm.guest.staging.reflect.RuntimeMetadataDecoder.PRESERVED_FLAG_MASK;
+import static com.oracle.svm.guest.staging.reflect.RuntimeMetadataDecoder.SEPARATE_QUERY_CONDITIONS;
 import static com.oracle.svm.hosted.code.ReflectionRuntimeMetadata.AccessibleObjectMetadata;
 import static com.oracle.svm.hosted.code.ReflectionRuntimeMetadata.ClassMetadata;
 import static com.oracle.svm.hosted.code.ReflectionRuntimeMetadata.ConstructorMetadata;
@@ -92,7 +94,7 @@ import com.oracle.svm.core.code.RuntimeMetadataEncoding;
 import com.oracle.svm.core.configure.ConditionalRuntimeValue;
 import com.oracle.svm.guest.staging.configure.RuntimeDynamicAccessMetadata;
 import com.oracle.svm.core.encoder.SymbolEncoder;
-import com.oracle.svm.core.hub.DynamicHub;
+import com.oracle.svm.core.hub.DynamicHubUtils;
 import com.oracle.svm.core.imagelayer.ImageLayerBuildingSupport;
 import com.oracle.svm.jvmci.shared.meta.SharedField;
 import com.oracle.svm.guest.staging.reflect.target.EncodedRuntimeMetadataSupplier;
@@ -447,9 +449,7 @@ public class RuntimeMetadataEncoderImpl implements RuntimeMetadataEncoder {
         String deletedReason = (deleteAnnotation != null) ? deleteAnnotation.value() : null;
         RuntimeDynamicAccessMetadata dynamicAccessMetadata = conditionalReflectField.getDynamicAccessMetadata();
         /* Fill encoders with the necessary values. */
-        for (Class<?> conditionType : dynamicAccessMetadata.getTypesForEncoding()) {
-            encoders.classes.addObject(conditionType);
-        }
+        registerMemberConditionTypes(dynamicAccessMetadata);
         encoders.memberNames.addObject(name);
         encoders.classes.addObject(type.getJavaClass());
         encoders.otherStrings.addObject(signature);
@@ -479,9 +479,7 @@ public class RuntimeMetadataEncoderImpl implements RuntimeMetadataEncoder {
         String signature = getSignature(reflectMethod);
 
         /* Fill encoders with the necessary values. */
-        for (Class<?> type : dynamicAccessMetadata.getTypesForEncoding()) {
-            encoders.classes.addObject(type);
-        }
+        registerMemberConditionTypes(dynamicAccessMetadata);
         if (isMethod) {
             encoders.memberNames.addObject(name);
             encoders.classes.addObject(returnType.getJavaClass());
@@ -861,13 +859,13 @@ public class RuntimeMetadataEncoderImpl implements RuntimeMetadataEncoder {
                 int nestMembersEncodingIndex = encodeAndAddCollection(buf, classMetadata.nestMembers, this::encodeType, true);
                 int signersEncodingIndex = encodeAndAddCollection(buf, classMetadata.signers, this::encodeObject, true);
                 if (anySet(enclosingMethodInfoIndex, annotationsIndex, typeAnnotationsIndex, classesEncodingIndex, permittedSubclassesIndex, nestMembersEncodingIndex, signersEncodingIndex)) {
-                    hub.setHubMetadata(enclosingMethodInfoIndex, annotationsIndex, typeAnnotationsIndex, classesEncodingIndex, permittedSubclassesIndex, nestMembersEncodingIndex,
+                    DynamicHubUtils.setHubMetadata(hub, enclosingMethodInfoIndex, annotationsIndex, typeAnnotationsIndex, classesEncodingIndex, permittedSubclassesIndex, nestMembersEncodingIndex,
                                     signersEncodingIndex);
                 }
                 if (assignEmptyAnnotationData && classMetadata.annotations.length == 0) {
                     HostedClass superclass = declaringType.getSuperclass();
                     if (superclass == null || hasNoInheritableAnnotations(superclass, inheritedAnnotationType, cachedNoInheritableAnnotations)) {
-                        hub.setEmptyAnnotationData();
+                        DynamicHubUtils.setEmptyAnnotationData(hub);
                     }
                 }
             }
@@ -881,7 +879,7 @@ public class RuntimeMetadataEncoderImpl implements RuntimeMetadataEncoder {
             int unsafeAllocationIndex = encodeAndAddElement(buf, b -> encodeDynamicAccess(b, classMetadata != null ? classMetadata.unsafeAllocation : null));
             int classFlags = classMetadata != null ? classMetadata.flags : hub.getModifiers();
             if (anySet(fieldsIndex, methodsIndex, constructorsIndex, recordComponentsIndex, dynamicAccessIndex, unsafeAllocationIndex) || classFlags != hub.getModifiers()) {
-                hub.setReflectionMetadata(fieldsIndex, methodsIndex, constructorsIndex, recordComponentsIndex, dynamicAccessIndex, unsafeAllocationIndex, classFlags);
+                DynamicHubUtils.setReflectionMetadata(hub, fieldsIndex, methodsIndex, constructorsIndex, recordComponentsIndex, dynamicAccessIndex, unsafeAllocationIndex, classFlags);
             }
         }
 
@@ -1024,7 +1022,7 @@ public class RuntimeMetadataEncoderImpl implements RuntimeMetadataEncoder {
         modifiers |= field.negative ? NEGATIVE_FLAG_MASK : 0;
         modifiers |= field.dynamicAccessMetadata.isPreserved() ? PRESERVED_FLAG_MASK : 0;
         buf.putUV(modifiers);
-        encodeConditions(buf, field.dynamicAccessMetadata);
+        encodeMemberConditions(buf, field.dynamicAccessMetadata);
 
         if (field.heapObject != null) {
             encodeObject(buf, field.heapObject);
@@ -1053,6 +1051,25 @@ public class RuntimeMetadataEncoderImpl implements RuntimeMetadataEncoder {
         }
         buf.putU1(dynamicAccessMetadata.isPreserved() ? 1 : 0);
         encodeConditions(buf, dynamicAccessMetadata);
+    }
+
+    private void registerMemberConditionTypes(RuntimeDynamicAccessMetadata metadata) {
+        for (Class<?> type : metadata.getTypesForEncoding()) {
+            encoders.classes.addObject(type);
+        }
+        if (metadata.queryConditions() != metadata) {
+            for (Class<?> type : metadata.queryConditions().getTypesForEncoding()) {
+                encoders.classes.addObject(type);
+            }
+        }
+    }
+
+    private void encodeMemberConditions(UnsafeArrayTypeWriter buf, RuntimeDynamicAccessMetadata metadata) {
+        if (metadata.queryConditions() != metadata) {
+            buf.putSV(SEPARATE_QUERY_CONDITIONS);
+            encodeConditions(buf, metadata.queryConditions());
+        }
+        encodeConditions(buf, metadata);
     }
 
     private void encodeConditions(UnsafeArrayTypeWriter buf, RuntimeDynamicAccessMetadata dynamicAccessMetadata) {
@@ -1116,7 +1133,7 @@ public class RuntimeMetadataEncoderImpl implements RuntimeMetadataEncoder {
         modifiers |= executable.dynamicAccessMetadata.isPreserved() ? PRESERVED_FLAG_MASK : 0;
         buf.putUV(modifiers);
 
-        encodeConditions(buf, executable.dynamicAccessMetadata);
+        encodeMemberConditions(buf, executable.dynamicAccessMetadata);
 
         if (executable.heapObject != null) {
             encodeObject(buf, executable.heapObject);

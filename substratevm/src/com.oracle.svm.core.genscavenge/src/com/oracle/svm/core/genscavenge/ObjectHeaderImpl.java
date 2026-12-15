@@ -36,11 +36,11 @@ import org.graalvm.word.impl.Word;
 
 import com.oracle.svm.shared.AlwaysInline;
 import com.oracle.svm.shared.config.ObjectLayout;
-import com.oracle.svm.core.heap.Heap;
-import com.oracle.svm.core.heap.ObjectHeader;
+import com.oracle.svm.guest.staging.core.heap.Heap;
+import com.oracle.svm.guest.staging.core.heap.ObjectHeader;
 import com.oracle.svm.core.heap.ReferenceAccess;
-import com.oracle.svm.core.hub.DynamicHub;
-import com.oracle.svm.core.hub.LayoutEncoding;
+import com.oracle.svm.guest.staging.core.hub.DynamicHub;
+import com.oracle.svm.guest.staging.core.hub.LayoutEncoding;
 import com.oracle.svm.core.image.ImageHeapObject;
 import com.oracle.svm.guest.staging.core.graal.KnownIntrinsics;
 import com.oracle.svm.core.thread.VMOperation;
@@ -316,10 +316,10 @@ public final class ObjectHeaderImpl extends ObjectHeader {
     }
 
     @Override
-    public long encodeHubPointerForImageHeap(ImageHeapObject obj, long hubOffsetFromHeapBase) {
+    public long encodeHubPointerForImageHeap(Object obj, long hubOffsetFromHeapBase) {
         long header = hubOffsetFromHeapBase << numReservedExtraHubBits;
         assert (header & reservedHubBitsMask) == 0 : "Object header bits must be zero initially";
-        ChunkedImageHeapPartition partition = (ChunkedImageHeapPartition) obj.getPartition();
+        ChunkedImageHeapPartition partition = (ChunkedImageHeapPartition) ((ImageHeapObject) obj).getPartition();
         if (partition.isWritable() && HeapImpl.usesImageHeapCardMarking()) {
             header |= REMSET_OR_MARKED1_BIT.rawValue();
         }
@@ -381,8 +381,8 @@ public final class ObjectHeaderImpl extends ObjectHeader {
     }
 
     /**
-     * Mark an object, either for {@link CompactingOldGeneration}, or also in copying collections to
-     * track pinned objects in aligned chunks.
+     * Mark an object, either for {@link CompactingOldGeneration}, or also in copying collections
+     * for objects in aligned chunks with pinned objects.
      */
     @Uninterruptible(reason = "Called from uninterruptible code.", mayBeInlined = true)
     public static void setMarked(Object o) {

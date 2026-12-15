@@ -1717,7 +1717,7 @@ final class EngineAccessor extends Accessor {
 
         @Override
         public boolean skipEngineValidation(RootNode rootNode) {
-            return rootNode instanceof HostToGuestRootNode || rootNode instanceof ThreadSpawnRootNode;
+            return rootNode instanceof HostToGuestRootNode || rootNode instanceof ThreadSpawnRootNode || rootNode instanceof PolyglotProxyClass.ObjectMethodRootNode;
         }
 
         @Override
@@ -2485,6 +2485,16 @@ final class EngineAccessor extends Accessor {
         @Override
         public TruffleLogger getEngineLogger(Object polyglotEngine) {
             return ((PolyglotEngineImpl) polyglotEngine).getEngineLogger();
+        }
+
+        @Override
+        public long getPlatformStackEnd() {
+            return JDKSupport.getPlatformStackEnd0();
+        }
+
+        @Override
+        public Throwable migrateTruffleException(Object receiverContext, RuntimeException exception, Object valueContext) {
+            return OtherContextGuestObject.migrateTruffleException((PolyglotContextImpl) receiverContext, exception, (PolyglotContextImpl) valueContext);
         }
     }
 

@@ -1,6 +1,6 @@
 suite = {
     "name": "vm",
-    "mxversion": "7.67.0",
+    "mxversion": "7.89.0",
     "version_from" : "sdk",
     "release_from" : "sdk",
     "groupId" : "org.graalvm",
@@ -34,7 +34,7 @@ suite = {
                 "name": "graal-nodejs",
                 "subdir": True,
                 "dynamic": True,
-                "version": "220f582dbd3c4bc65e7ca1c8348bddaaf2196fbb",
+                "version": "e3f47cc2f4f88ad3bf0efb359bda4808efdc0ec6",
                 "urls" : [
                     {"url" : "https://github.com/graalvm/graaljs.git", "kind" : "git"},
                 ]
@@ -43,14 +43,14 @@ suite = {
                 "name": "graal-js",
                 "subdir": True,
                 "dynamic": True,
-                "version": "220f582dbd3c4bc65e7ca1c8348bddaaf2196fbb",
+                "version": "e3f47cc2f4f88ad3bf0efb359bda4808efdc0ec6",
                 "urls": [
                     {"url": "https://github.com/graalvm/graaljs.git", "kind" : "git"},
                 ]
             },
             {
                 "name": "graalpython",
-                "version": "0cd86c785b2824d863fe61a6078edf80fa729cbe",
+                "version": "31768513ed706d5cef45d7fa3a7895fb080a67f3",
                 "dynamic": True,
                 "urls": [
                     {"url": "https://github.com/graalvm/graalpython.git", "kind": "git"},
@@ -68,7 +68,7 @@ suite = {
             {
                 "name": "barista",
                 "subdir": False,
-                "version": "0.8.1",
+                "version": "0.8.2",
                 "foreign": True, # barista is not an mx suite
                 "dynamic": True,
                 "urls": [

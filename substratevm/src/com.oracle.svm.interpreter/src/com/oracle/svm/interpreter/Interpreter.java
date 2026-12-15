@@ -268,8 +268,8 @@ import com.oracle.svm.core.ForeignSupport;
 import com.oracle.svm.core.NeverInlineTrivial;
 import com.oracle.svm.core.StaticFieldsSupport;
 import com.oracle.svm.core.SubstrateOptions;
-import com.oracle.svm.core.hub.DynamicHub;
-import com.oracle.svm.core.hub.DynamicHubIntrinsics;
+import com.oracle.svm.core.hub.DynamicHubUtils;
+import com.oracle.svm.guest.staging.core.graal.KnownIntrinsics;
 import com.oracle.svm.core.invoke.Target_java_lang_invoke_MemberName;
 import com.oracle.svm.core.methodhandles.MethodHandleInterpreterUtils;
 import com.oracle.svm.espresso.classfile.ConstantPool;
@@ -277,6 +277,7 @@ import com.oracle.svm.espresso.shared.meta.SignaturePolymorphicIntrinsic;
 import com.oracle.svm.espresso.shared.resolver.CallKind;
 import com.oracle.svm.espresso.shared.resolver.CallSiteType;
 import com.oracle.svm.espresso.shared.resolver.ResolvedCall;
+import com.oracle.svm.guest.staging.core.hub.DynamicHub;
 import com.oracle.svm.guest.staging.jdk.InternalVMMethod;
 import com.oracle.svm.interpreter.debug.DebuggerEvents;
 import com.oracle.svm.interpreter.debug.EventKind;
@@ -3216,6 +3217,10 @@ public final class Interpreter {
             } else {
                 targetBCI = TableSwitch.uncheckedDefaultTarget(frame.code, curBCI);
             }
+            if (virtualStack.getState() == STATE_PROFILING) {
+                int caseIndex = low <= index && index <= high ? index - low : high - low + 1;
+                profileSwitch(frame.methodProfile, curBCI, caseIndex);
+            }
             virtualStack.pop1(frame, false);
             return finishJump(curBCI, targetBCI, frame, virtualStack);
         }
@@ -3234,12 +3239,18 @@ public final class Interpreter {
                 } else if (midVal > key) {
                     high = mid - 1;
                 } else {
+                    if (virtualStack.getState() == STATE_PROFILING) {
+                        profileSwitch(frame.methodProfile, curBCI, mid);
+                    }
                     virtualStack.pop1(frame, false);
                     return finishJump(curBCI, curBCI + LookupSwitch.uncheckedOffsetAt(frame.code, curBCI, mid), frame, virtualStack);
                 }
             }
 
             virtualStack.pop1(frame, false);
+            if (virtualStack.getState() == STATE_PROFILING) {
+                profileSwitch(frame.methodProfile, curBCI, LookupSwitch.uncheckedNumberOfCases(frame.code, curBCI));
+            }
             return finishJump(curBCI, LookupSwitch.uncheckedDefaultTarget(frame.code, curBCI), frame, virtualStack);
         }
 
@@ -3333,10 +3344,11 @@ public final class Interpreter {
                  */
                 virtualStack.popArguments(callerFrame, linkedInvoke.argumentKinds, calleeArgs, linkedInvoke.getAppendix(opcode));
             }
+            byte receiverCheckKind = linkedInvoke.getReceiverCheckKind(opcode);
             if (linkedInvoke.hasReceiver(opcode)) {
                 Object receiver = profileAndCheckReceiver(callerFrame, curBCI, calleeArgs, virtualStack.getState());
-                if (linkedInvoke.requiresSymbolicTypeCheck(opcode)) {
-                    DynamicHub instanceHub = DynamicHubIntrinsics.readHub(receiver);
+                if (receiverCheckKind == LinkedInvoke.SYMBOLIC_TYPE_CHECK) {
+                    DynamicHub instanceHub = KnownIntrinsics.readHub(receiver);
                     if (linkedInvoke.symbolicHolder != null) {
                         // JVMS 4.9.2, Structural Constraints (the non-constructor invokespecial
                         // target-reference paragraph), requires compatibility with the calling type.
@@ -3344,14 +3356,22 @@ public final class Interpreter {
                         DynamicHub typeHub = opcode == INVOKESPECIAL ? callerFrame.method.getDeclaringClass().getHub() : linkedInvoke.symbolicHolder.getHub();
                         boolean assignable = InterpreterToVM.isAssignableFrom(typeHub, instanceHub, opcode != INVOKEINTERFACE);
                         if (GraalDirectives.injectBranchProbability(GraalDirectives.SLOWPATH_PROBABILITY, !assignable)) {
-                            throw incompatibleInvokeReceiver(instanceHub.getInterpreterType(), typeHub.getInterpreterType(), opcode);
+                            throw incompatibleInvokeReceiver(
+                                            DynamicHubUtils.getInterpreterType(instanceHub),
+                                            DynamicHubUtils.getInterpreterType(typeHub),
+                                            opcode);
                         }
                     }
                 }
             }
 
             boolean stayInInterpreter = callerFrame.forceStayInInterpreter() | preferStayInInterpreter;
-            Object retObj = InterpreterToVM.dispatchInvocation(linkedInvoke.seedMethod, calleeArgs, linkedInvoke.callKind, stayInInterpreter, false);
+            Object retObj;
+            if (opcode == INVOKEINTERFACE && receiverCheckKind == LinkedInvoke.COMBINED_INTERFACE_LOOKUP) {
+                retObj = InterpreterToVM.dispatchCheckedInterfaceInvocation(linkedInvoke.seedMethod, calleeArgs, stayInInterpreter);
+            } else {
+                retObj = InterpreterToVM.dispatchInvocation(linkedInvoke.seedMethod, calleeArgs, linkedInvoke.callKind, stayInInterpreter, false);
+            }
             virtualStack.pushBasicType(callerFrame, retObj, linkedInvoke.returnKind);
         }
 
@@ -3726,6 +3746,13 @@ public final class Interpreter {
         methodProfile.profileReceiver((int) bci, o);
     }
 
+    @AlwaysInline("Keep switch profiling in the profiling handler variants.")
+    private static void profileSwitch(MethodProfile methodProfile, long curBCI, int caseIndex) {
+        assert SubstrateOptions.useRistretto();
+        assert methodProfile != null;
+        methodProfile.profileSwitch((int) curBCI, caseIndex);
+    }
+
     @AlwaysInline("Keep branch profiling in the profiling handler variants.")
     private static void profileBranch(MethodProfile methodProfile, long curBCI, boolean branchTaken1) {
         assert SubstrateOptions.useRistretto();
@@ -3922,7 +3949,7 @@ public final class Interpreter {
 
     /// Reports an invalid interface receiver with the exception required by `opcode`.
     @NeverInline("Keep incompatible-receiver exception construction out of bytecode-handler stubs")
-    private static SemanticJavaException incompatibleInvokeReceiver(ResolvedJavaType receiverType, ResolvedJavaType symbolicHolder, int opcode) {
+    static SemanticJavaException incompatibleInvokeReceiver(ResolvedJavaType receiverType, ResolvedJavaType symbolicHolder, int opcode) {
         if (opcode == INVOKESPECIAL) {
             throw SemanticJavaException.raiseInlined(new IllegalAccessError(MetadataUtil.fmt("Receiver class %s must be the current class or a subtype of interface %s",
                             receiverType.toJavaName(), symbolicHolder.toJavaName())));
@@ -4147,7 +4174,7 @@ public final class Interpreter {
             traceInterpreter().string("  ").string(callKind.toString()).string(": ").string(seedMethod.toString()).newline();
         }
 
-        LinkedInvoke linkedInvoke = new LinkedInvoke(symbolicHolder, seedMethod, callKind, appendix, requiresSymbolicTypeCheck);
+        LinkedInvoke linkedInvoke = new LinkedInvoke(symbolicHolder, seedMethod, callKind, appendix, requiresSymbolicTypeCheck, opcode);
         linkedInvoke = frame.constantPoolCacheLinkedInvoke(cpi, opcode, linkedInvoke);
         return linkedInvoke;
     }

@@ -35,6 +35,7 @@ import com.oracle.svm.core.deopt.SubstrateInstalledCode;
 import com.oracle.svm.core.heap.VMOperationInfos;
 import com.oracle.svm.jvmci.shared.meta.SharedMethod;
 import com.oracle.svm.core.thread.JavaVMOperation;
+import com.oracle.svm.guest.staging.core.code.CodeInfo;
 import com.oracle.svm.shared.util.VMError;
 
 public class AbstractRuntimeCodeInstaller {
@@ -102,8 +103,6 @@ public class AbstractRuntimeCodeInstaller {
      * unless they explicitly manage tether ownership.
      */
     protected static void doInstallPreparedAndTethered(SharedMethod method, CodeInfo codeInfo, SubstrateInstalledCode installedCode) {
-        /* The code and its metadata are complete now, so account their final sizes. */
-        RuntimeCodeInfoMemory.singleton().updateSizeCounters(codeInfo);
         InstallCodeOperation vmOp = new InstallCodeOperation(method, codeInfo, installedCode);
         vmOp.enqueue();
         if (vmOp.error != null) {

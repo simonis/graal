@@ -30,6 +30,7 @@ import java.lang.reflect.Array;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.Modifier;
 import java.lang.reflect.Proxy;
 import java.util.Arrays;
 import java.util.Objects;
@@ -79,8 +80,7 @@ import com.oracle.svm.core.graal.snippets.SubstrateSharedGraphBuilderPlugins;
 import com.oracle.svm.core.graal.stackvalue.LateStackValueNode;
 import com.oracle.svm.core.graal.stackvalue.StackValueNode;
 import com.oracle.svm.core.heap.ReferenceAccessImpl;
-import com.oracle.svm.core.hub.DynamicHub;
-import com.oracle.svm.core.hub.DynamicHubIntrinsics;
+import com.oracle.svm.guest.staging.core.hub.DynamicHub;
 import com.oracle.svm.core.imagelayer.AccessImageSingletonFactory;
 import com.oracle.svm.core.imagelayer.ImageLayerBuildingSupport;
 import com.oracle.svm.core.jdk.SimdSortSupport;
@@ -95,6 +95,7 @@ import com.oracle.svm.guest.staging.core.graal.MemoryBarriers.BarrierKind;
 import com.oracle.svm.guest.staging.core.graal.stackvalue.UnsafeLateStackValue;
 import com.oracle.svm.guest.staging.core.graal.stackvalue.UnsafeStackValue;
 import com.oracle.svm.guest.staging.core.jdk.UninterruptibleUtils;
+import com.oracle.svm.guest.staging.util.UnsignedMath;
 import com.oracle.svm.hosted.AbstractAnalysisMetadataTrackingNode;
 import com.oracle.svm.hosted.ImageClassLoader;
 import com.oracle.svm.hosted.ReachabilityCallbackNode;
@@ -124,6 +125,7 @@ import com.oracle.svm.util.dynamicaccess.JVMCIRuntimeReflection;
 
 import jdk.graal.compiler.core.common.CompressEncoding;
 import jdk.graal.compiler.core.common.NativeImageSupport;
+import jdk.graal.compiler.core.common.calc.Condition;
 import jdk.graal.compiler.core.common.type.AbstractObjectStamp;
 import jdk.graal.compiler.core.common.type.IntegerStamp;
 import jdk.graal.compiler.core.common.type.StampFactory;
@@ -157,8 +159,10 @@ import jdk.graal.compiler.nodes.graphbuilderconf.InvocationPlugin.RequiredInvoca
 import jdk.graal.compiler.nodes.graphbuilderconf.InvocationPlugins;
 import jdk.graal.compiler.nodes.graphbuilderconf.InvocationPlugins.Registration;
 import jdk.graal.compiler.nodes.graphbuilderconf.InvocationPlugins.TypeSymbol;
+import jdk.graal.compiler.nodes.java.ArrayLengthNode;
 import jdk.graal.compiler.nodes.java.DynamicNewInstanceNode;
 import jdk.graal.compiler.nodes.java.DynamicNewInstanceWithExceptionNode;
+import jdk.graal.compiler.nodes.java.FinalFieldBarrierNode;
 import jdk.graal.compiler.nodes.java.InstanceOfDynamicNode;
 import jdk.graal.compiler.nodes.java.NewArrayNode;
 import jdk.graal.compiler.nodes.java.StoreIndexedNode;
@@ -234,6 +238,7 @@ public class SubstrateGraphBuilderPlugins {
         registerSizeOfPlugins(plugins);
         registerReferencePlugins(plugins, parsingReason);
         registerReferenceAccessPlugins(plugins);
+        registerGuestUnsignedMathPlugins(plugins);
         registerDualPivotQuicksortPlugins(plugins, parsingReason);
         if (supportsStubBasedPlugins) {
             registerAESPlugins(plugins);
@@ -285,6 +290,11 @@ public class SubstrateGraphBuilderPlugins {
                 return true;
             }
         });
+    }
+
+    private static void registerGuestUnsignedMathPlugins(InvocationPlugins plugins) {
+        Registration r = new Registration(plugins, UnsignedMath.class);
+        r.register(new StandardGraphBuilderPlugins.UnsignedMathPlugin(Condition.AE, "aboveOrEqual", int.class, int.class));
     }
 
     private static void registerArenaPlugins(InvocationPlugins plugins) {
@@ -877,12 +887,16 @@ public class SubstrateGraphBuilderPlugins {
             @Override
             public boolean apply(GraphBuilderContext b, ResolvedJavaMethod targetMethod, Receiver receiver, ValueNode fieldNode) {
                 Field targetField = asConstantObject(b, Field.class, fieldNode);
-                if (targetField != null) {
-                    ResolvedJavaField resolvedJavaField = b.getMetaAccess().lookupJavaField(targetField);
-                    return processFieldOffset(b, receiver, isSunMiscUnsafe, resolvedJavaField);
+                if (targetField == null) {
+                    /* The field is either null or unknown at build time. */
+                    return false;
                 }
-                /* A NullPointerException will be thrown at run time for this call. */
-                return false;
+                if (Modifier.isStatic(targetField.getModifiers())) {
+                    /* Let objectFieldOffset(Field) reject the static field. */
+                    return false;
+                }
+                ResolvedJavaField resolvedJavaField = b.getMetaAccess().lookupJavaField(targetField);
+                return processFieldOffset(b, receiver, isSunMiscUnsafe, resolvedJavaField);
             }
         });
         SubstrateSharedGraphBuilderPlugins.registerUnsafeAllocateInstancePlugin(r);
@@ -940,7 +954,8 @@ public class SubstrateGraphBuilderPlugins {
                  */
                 Class<?> clazz = asConstantObject(b, Class.class, clazzNode);
                 int dimensionCount = asConstantIntegerOrMinusOne(GraphUtil.arrayLength(dimensionsNode, ArrayLengthProvider.FindLengthMode.SEARCH_ONLY, b.getConstantReflection()));
-                if (clazz != null && dimensionCount > 0) {
+                /* void.class has no corresponding array type, so leave it to the regular method implementation. */
+                if (clazz != null && clazz != void.class && dimensionCount > 0) {
                     AnalysisType type = (AnalysisType) b.getMetaAccess().lookupJavaType(clazz);
                     for (int i = 0; i < dimensionCount && type.getArrayDimension() < 255; i++) {
                         type = type.getArrayClass();
@@ -968,8 +983,19 @@ public class SubstrateGraphBuilderPlugins {
                 return true;
             }
         });
-        Registration hubRegistration = new Registration(plugins, DynamicHubIntrinsics.class);
-        hubRegistration.register(new RequiredInvocationPlugin("readHub", Object.class) {
+        r.register(new RequiredInlineOnlyInvocationPlugin("readArrayLikeLength", Object.class) {
+            @Override
+            public boolean apply(GraphBuilderContext b, ResolvedJavaMethod targetMethod, Receiver receiver, ValueNode object) {
+                return ArrayLengthNode.intrinsify(b, object);
+            }
+        });
+        r.register(new RequiredInlineOnlyInvocationPlugin("ensureClassInitialized", Class.class) {
+            @Override
+            public boolean apply(GraphBuilderContext b, ResolvedJavaMethod targetMethod, Receiver receiver, ValueNode clazz) {
+                return EnsureClassInitializedNode.intrinsify(b, clazz);
+            }
+        });
+        r.register(new RequiredInvocationPlugin("readHub", Object.class) {
             @Override
             public boolean apply(GraphBuilderContext b, ResolvedJavaMethod targetMethod, Receiver receiver, ValueNode object) {
                 ValueNode nonNullObject = b.nullCheckedValue(object);
@@ -1100,6 +1126,13 @@ public class SubstrateGraphBuilderPlugins {
                                     b.getMethod().asStackTraceElement(b.bci()) + ": " + ex.getMessage());
                 }
                 b.add(new MembarNode(fenceKind));
+                return true;
+            }
+        });
+        r.register(new RequiredInlineOnlyInvocationPlugin("finalFieldBarrier", Object.class) {
+            @Override
+            public boolean apply(GraphBuilderContext b, ResolvedJavaMethod targetMethod, Receiver receiver, ValueNode object) {
+                b.add(new FinalFieldBarrierNode(object));
                 return true;
             }
         });
@@ -1266,7 +1299,8 @@ public class SubstrateGraphBuilderPlugins {
         if (clazz == null) {
             return null;
         }
-        return ClassInitializationSupport.singleton().shouldFoldAssertionStatus(clazz) ? AssertionsSupport.singleton().desiredAssertionStatus(clazz) : null;
+        ResolvedJavaType type = GuestAccess.get().lookupType(clazz);
+        return ClassInitializationSupport.singleton().shouldFoldAssertionStatus(type) ? AssertionsSupport.singleton().desiredAssertionStatus(type) : null;
     }
 
     protected static long longValue(GraphBuilderContext b, ResolvedJavaMethod targetMethod, ValueNode node, String name) {

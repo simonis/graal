@@ -57,7 +57,6 @@ import org.graalvm.word.impl.Word.Operation;
 import com.oracle.graal.pointsto.BigBang;
 import com.oracle.graal.pointsto.PointsToAnalysis;
 import com.oracle.graal.pointsto.api.HostVM;
-import com.oracle.graal.pointsto.api.PointstoOptions;
 import com.oracle.graal.pointsto.constraints.UnsupportedFeatureException;
 import com.oracle.graal.pointsto.constraints.UnsupportedPlatformException;
 import com.oracle.graal.pointsto.flow.AnalysisParsedGraph.GraphMetadata;
@@ -88,8 +87,8 @@ import com.oracle.svm.core.graal.stackvalue.StackValueNode;
 import com.oracle.svm.core.heap.FillerArray;
 import com.oracle.svm.core.heap.StoredContinuation;
 import com.oracle.svm.core.heap.Target_java_lang_ref_Reference;
-import com.oracle.svm.core.hub.DynamicHub;
-import com.oracle.svm.core.hub.DynamicHubCompanion;
+import com.oracle.svm.guest.staging.core.hub.DynamicHub;
+import com.oracle.svm.guest.staging.core.hub.DynamicHubCompanion;
 import com.oracle.svm.guest.staging.hub.Hybrid;
 import com.oracle.svm.core.hub.PredefinedClassesSupport;
 import com.oracle.svm.guest.staging.hub.ReferenceType;
@@ -150,6 +149,7 @@ import com.oracle.svm.shared.util.ReflectionUtil;
 import com.oracle.svm.shared.util.VMError;
 import com.oracle.svm.util.GuestAccess;
 import com.oracle.svm.util.GuestAnnotationAccess;
+import com.oracle.svm.util.JVMCIReflectionUtil;
 import com.oracle.svm.util.OriginalClassProvider;
 import com.oracle.svm.util.OriginalFieldProvider;
 import com.oracle.svm.util.OriginalMethodProvider;
@@ -168,9 +168,14 @@ import jdk.graal.compiler.java.GraphBuilderPhase.Instance;
 import jdk.graal.compiler.nodes.StaticDeoptimizingNode;
 import jdk.graal.compiler.nodes.StructuredGraph;
 import jdk.graal.compiler.nodes.ValueNode;
+import jdk.graal.compiler.nodes.extended.FieldOffsetProvider;
+import jdk.graal.compiler.nodes.extended.RawStoreNode;
 import jdk.graal.compiler.nodes.graphbuilderconf.GraphBuilderConfiguration;
 import jdk.graal.compiler.nodes.graphbuilderconf.IntrinsicContext;
 import jdk.graal.compiler.nodes.graphbuilderconf.InvocationPlugins;
+import jdk.graal.compiler.nodes.java.AbstractUnsafeCompareAndSwapNode;
+import jdk.graal.compiler.nodes.java.AtomicReadAndAddNode;
+import jdk.graal.compiler.nodes.java.AtomicReadAndWriteNode;
 import jdk.graal.compiler.nodes.java.StoreFieldNode;
 import jdk.graal.compiler.options.Option;
 import jdk.graal.compiler.options.OptionKey;
@@ -186,6 +191,7 @@ import jdk.internal.vm.annotation.Stable;
 import jdk.vm.ci.meta.ConstantReflectionProvider;
 import jdk.vm.ci.meta.DeoptimizationReason;
 import jdk.vm.ci.meta.JavaConstant;
+import jdk.vm.ci.meta.JavaKind;
 import jdk.vm.ci.meta.JavaType;
 import jdk.vm.ci.meta.MetaAccessProvider;
 import jdk.vm.ci.meta.ResolvedJavaField;
@@ -649,7 +655,7 @@ public class SVMHost extends HostVM {
                         type.hasDefaultMethods(), type.declaresDefaultMethods(), isSealed, isVMInternal, isLinked, isProxyClass);
 
         return new DynamicHub(javaClass, className, computeHubType(type), ReferenceType.computeReferenceType(javaClass),
-                        superHub, componentHub, sourceFileName, modifiers, flags, hubClassLoader, nestHost,
+                        superHub, componentHub, type.isArray(), sourceFileName, modifiers, flags, hubClassLoader, nestHost,
                         simpleBinaryName, getDeclaringClass(javaClass), getSignature(javaClass), layerId);
     }
 
@@ -693,11 +699,12 @@ public class SVMHost extends HostVM {
     }
 
     private LinkageError handleLinkageError(Class<?> javaClass, String methodName, LinkageError linkageError) {
-        if (!linkAtBuildTimeSupport.linkAtBuildTime(javaClass)) {
+        ResolvedJavaType type = originalMetaAccess.lookupJavaType(javaClass);
+        if (!linkAtBuildTimeSupport.linkAtBuildTime(type)) {
             return linkageError; /* It's rethrown at run time. */
         }
         String message = "Discovered a type for which " + methodName + " cannot be called: " + javaClass.getTypeName() + ". " +
-                        linkAtBuildTimeSupport.errorMessageFor(javaClass);
+                        linkAtBuildTimeSupport.errorMessageFor(type);
         throw new UnsupportedFeatureException(message, linkageError);
     }
 
@@ -807,8 +814,8 @@ public class SVMHost extends HostVM {
                  * Later elimination of a store does not discharge its validation obligation. Parsing
                  * may already have simplified the graph, so this is not a bytecode-level write summary.
                  */
-                List<AnalysisField> closedFieldWrites = graph.getNodes().filter(StoreFieldNode.class).stream()
-                                .map(store -> (AnalysisField) store.field()).filter(this::isAlwaysClosedField).distinct().toList();
+                List<AnalysisField> closedFieldWrites = graph.getNodes().stream().map(SVMHost::getWrittenField)
+                                .filter(field -> field != null && isAlwaysClosedField(field)).distinct().toList();
                 metadata.setClosedFieldWrites(closedFieldWrites);
                 checkClosedFieldWrites(method, closedFieldWrites);
             }
@@ -820,7 +827,7 @@ public class SVMHost extends HostVM {
                  * StaticFinalFieldFoldingPhase and the nodes it references safe for execution at
                  * image run time.
                  */
-                if (StaticFinalFieldFoldingPhase.isEnabled() && !SubstrateCompilationDirectives.isDeoptTarget(method)) {
+                if (StaticFinalFieldFoldingPhase.isEnabled() && !SubstrateCompilationDirectives.isDeoptTarget(method) && allowAnalysisSpecialization(method)) {
                     new StaticFinalFieldFoldingPhase().apply(graph, getProviders(method.getMethodVariantKey()));
                 }
                 /*
@@ -858,8 +865,39 @@ public class SVMHost extends HostVM {
         }
     }
 
+    /**
+     * Resolve direct field stores and Unsafe writes whose offset implements
+     * {@link FieldOffsetProvider}, identifying the target field. Plain and volatile Unsafe writes can
+     * still be {@link RawStoreNode}s before canonicalization converts them to {@link StoreFieldNode}s,
+     * while atomic updates retain their own node classes. Opaque offsets and accesses without an
+     * object receiver do not identify a field here.
+     * <p>
+     * Points-to analysis uses the same criterion for precise field accesses. It can model other
+     * Unsafe accesses through indexed or generic unsafe flows, or conservative field summaries,
+     * without identifying a target field here. Such accesses can still be supported: returning
+     * {@code null} does not establish absence of field writes, grant write permission, or provide
+     * memory safety for arbitrary offsets.
+     */
+    private static AnalysisField getWrittenField(Node node) {
+        return (AnalysisField) switch (node) {
+            case StoreFieldNode store -> store.field();
+            case RawStoreNode store -> getFieldFromNode(store.object(), store.offset());
+            case AbstractUnsafeCompareAndSwapNode atomic -> getFieldFromNode(atomic.object(), atomic.offset());
+            case AtomicReadAndWriteNode atomic -> getFieldFromNode(atomic.object(), atomic.offset());
+            case AtomicReadAndAddNode atomic -> getFieldFromNode(atomic.object(), atomic.offset());
+            default -> null;
+        };
+    }
+
+    private static AnalysisField getFieldFromNode(ValueNode object, ValueNode offset) {
+        if (object.getStackKind() == JavaKind.Object && offset instanceof FieldOffsetProvider fieldOffset) {
+            return (AnalysisField) fieldOffset.getField();
+        }
+        return null;
+    }
+
     protected void optimizeAfterParsing(BigBang bb, AnalysisMethod method, StructuredGraph graph) {
-        if (PointstoOptions.EscapeAnalysisBeforeAnalysis.getValue(bb.getOptions())) {
+        if (bb.escapeAnalysisBeforeAnalysis()) {
             if (method.isOriginalMethod()) {
                 /*
                  * Deoptimization Targets cannot have virtual objects in frame states.
@@ -1043,7 +1081,7 @@ public class SVMHost extends HostVM {
      * universe.
      */
     private ResolvedJavaField lookupOriginalDeclaredField(Class<?> declaringClass, String fieldName) {
-        return originalMetaAccess.lookupJavaField(ReflectionUtil.lookupField(declaringClass, fieldName));
+        return JVMCIReflectionUtil.getUniqueDeclaredField(originalMetaAccess, declaringClass, fieldName);
     }
 
     /**
@@ -1064,6 +1102,8 @@ public class SVMHost extends HostVM {
         closedFields.add(lookupOriginalDeclaredField(DynamicHub.class, "openTypeWorldInterfaceHashTable"));
         closedFields.add(lookupOriginalDeclaredField(DynamicHub.class, "interfaceID"));
         closedFields.add(lookupOriginalDeclaredField(DynamicHub.class, "typeIDDepth"));
+        closedFields.add(lookupOriginalDeclaredField(DynamicHub.class, "arrayDimensions"));
+        closedFields.add(lookupOriginalDeclaredField(DynamicHub.class, "arrayElementalType"));
         closedFields.add(lookupOriginalDeclaredField(DynamicHub.class, "typeID"));
         closedFields.add(lookupOriginalDeclaredField(DynamicHub.class, "monitorOffset"));
         closedFields.add(lookupOriginalDeclaredField(DynamicHub.class, "hubType"));

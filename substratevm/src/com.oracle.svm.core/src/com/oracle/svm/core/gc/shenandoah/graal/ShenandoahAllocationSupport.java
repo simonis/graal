@@ -29,7 +29,7 @@ import com.oracle.svm.core.gc.shared.graal.NativeGCAllocationSupport;
 import com.oracle.svm.core.gc.shenandoah.ShenandoahConstants;
 import com.oracle.svm.core.gc.shenandoah.ShenandoahHeap;
 import com.oracle.svm.core.gc.shenandoah.nativelib.ShenandoahLibrary;
-import com.oracle.svm.core.hub.DynamicHub;
+import com.oracle.svm.guest.staging.core.hub.DynamicHub;
 import com.oracle.svm.shared.singletons.traits.BuiltinTraits.BuildtimeAccessOnly;
 import com.oracle.svm.shared.singletons.traits.BuiltinTraits.DisallowLayered;
 import com.oracle.svm.shared.singletons.traits.BuiltinTraits.NoLayeredCallbacks;
@@ -102,6 +102,12 @@ public class ShenandoahAllocationSupport extends NativeGCAllocationSupport {
     }
 
     @Override
+    public long[] allocateMetaspaceLongArray(int length) {
+        DynamicHub hub = DynamicHub.fromClass(long[].class);
+        return (long[]) allocateMetaspaceArrayLikeObject(hub, length, MetaspaceAllocationKind.LONG_ARRAY);
+    }
+
+    @Override
     public Object allocateMetaspaceInstance(DynamicHub hub) {
         return allocateMetaspaceInstance0(hub);
     }
@@ -123,5 +129,6 @@ public class ShenandoahAllocationSupport extends NativeGCAllocationSupport {
         int DYNAMIC_HUB = 0;
         int BYTE_ARRAY = 1;
         int INT_ARRAY = 2;
+        int LONG_ARRAY = 3;
     }
 }

@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2012, 2023, Oracle and/or its affiliates. All rights reserved.
+ * Copyright (c) 2012, 2026, Oracle and/or its affiliates. All rights reserved.
  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
  *
  * This code is free software; you can redistribute it and/or modify it
@@ -25,10 +25,13 @@
 package com.oracle.svm.hosted.meta;
 
 import com.oracle.svm.core.config.ObjectLayoutCompilerSupport;
+import com.oracle.svm.guest.staging.core.hub.DynamicHub;
+import com.oracle.svm.guest.staging.core.hub.LayoutEncoding;
 import com.oracle.svm.hosted.ExcludeFromReferenceMapGuestValue;
 import com.oracle.svm.hosted.ContendedGuestValue;
 import java.io.Serializable;
 import java.lang.reflect.Modifier;
+import java.nio.LongBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.BitSet;
@@ -50,6 +53,7 @@ import org.graalvm.nativeimage.Platform;
 import org.graalvm.nativeimage.Platforms;
 import org.graalvm.nativeimage.c.function.CEntryPointLiteral;
 import org.graalvm.nativeimage.c.function.CFunction;
+import org.graalvm.word.impl.Word;
 
 import com.oracle.graal.pointsto.BigBang;
 import com.oracle.graal.pointsto.ObjectScanner.OtherReason;
@@ -71,20 +75,18 @@ import com.oracle.svm.core.StaticFieldsSupport;
 import com.oracle.svm.core.SubstrateOptions;
 import com.oracle.svm.core.c.BoxedRelocatedPointer;
 import com.oracle.svm.guest.staging.c.function.CFunctionOptions;
-import com.oracle.svm.core.classinitialization.ClassInitializationInfo;
+import com.oracle.svm.guest.staging.core.classinitialization.ClassInitializationInfo;
 import com.oracle.svm.shared.config.ObjectLayout;
 import com.oracle.svm.core.heap.FillerArray;
 import com.oracle.svm.core.heap.FillerObject;
-import com.oracle.svm.core.heap.Heap;
+import com.oracle.svm.guest.staging.core.heap.Heap;
 import com.oracle.svm.core.heap.InstanceReferenceMapEncoder;
 import com.oracle.svm.core.heap.ReferenceMapEncoder;
 import com.oracle.svm.core.heap.SmallestPossibleObject;
 import com.oracle.svm.core.heap.StoredContinuation;
 import com.oracle.svm.core.heap.SubstrateReferenceMap;
-import com.oracle.svm.core.hub.DynamicHub;
-import com.oracle.svm.core.hub.DynamicHubSupport;
+import com.oracle.svm.guest.staging.hub.DynamicHubSupport;
 import com.oracle.svm.core.hub.DynamicHubUtils;
-import com.oracle.svm.core.hub.LayoutEncoding;
 import com.oracle.svm.core.imagelayer.DynamicImageLayerInfo;
 import com.oracle.svm.core.imagelayer.ImageLayerBuildingSupport;
 import com.oracle.svm.core.meta.MethodRefSupport;
@@ -307,7 +309,7 @@ public class UniverseBuilder {
          * time by their subtypes.
          */
         if (hType.wrapped.isReachable() &&
-                        ClassInitializationSupport.singleton().maybeInitializeAtBuildTime(hostedJavaClass) &&
+                        ClassInitializationSupport.singleton().maybeInitializeAtBuildTime(aType) &&
                         hub.getClassInitializationInfo().getTypeReached() == ClassInitializationInfo.TypeReached.NOT_REACHED) {
             hType.wrapped.forAllSuperTypes(t -> {
                 var superHub = hUniverse.hostVM().dynamicHub(t);
@@ -943,6 +945,10 @@ public class UniverseBuilder {
         boolean closedTypeWorldHubLayout = SubstrateOptions.useClosedTypeWorldHubLayout();
         boolean useOffsets = SubstrateOptions.useRelativeCodePointers();
 
+        // Hash tables are immutable once constructed. Share equal contents within this image layer;
+        // the build-local map and its content-based LongBuffer keys do not enter the image heap.
+        Map<LongBuffer, long[]> interfaceHashTables = new HashMap<>();
+
         for (HostedType type : hUniverse.getTypes()) {
             hUniverse.hostVM().recordActivity();
 
@@ -955,25 +961,27 @@ public class UniverseBuilder {
                 if (instanceClass.isAbstract()) {
                     layoutHelper = LayoutEncoding.forAbstract();
                 } else if (dynamicHubLayout.isDynamicHub(type)) {
-                    layoutHelper = LayoutEncoding.forDynamicHub(type, dynamicHubLayout.vTableOffset(), ObjectLayoutCompilerSupport.getArrayIndexShift(ol, dynamicHubLayout.getVTableSlotStorageKind()));
+                    layoutHelper = forArrayLike(type, true, false, dynamicHubLayout.vTableOffset(),
+                                    ObjectLayoutCompilerSupport.getArrayIndexShift(ol, dynamicHubLayout.getVTableSlotStorageKind()));
                 } else if (HybridLayout.isHybrid(type)) {
                     HybridLayout hybridLayout = new HybridLayout(instanceClass, ol, hMetaAccess);
                     JavaKind storageKind = hybridLayout.getArrayElementStorageKind();
                     boolean isObject = (storageKind == JavaKind.Object);
-                    layoutHelper = LayoutEncoding.forHybrid(type, isObject, hybridLayout.getArrayBaseOffset(), ObjectLayoutCompilerSupport.getArrayIndexShift(ol, storageKind));
+                    layoutHelper = forArrayLike(type, true, isObject, hybridLayout.getArrayBaseOffset(),
+                                    ObjectLayoutCompilerSupport.getArrayIndexShift(ol, storageKind));
                 } else {
                     int instanceSize = instanceClass.getInstanceSize();
                     long sizeWithIdentityHash = LayoutEncoding.getPureInstanceSize(instanceSize, instanceClass.getIdentityHashOffset(), true);
                     UserError.guarantee(instanceSize > 0 && sizeWithIdentityHash <= Heap.getHeap().getMaxInstanceSize(),
                                     "Size of %s exceeds the maximum supported by the garbage collector.", type.toJavaName());
-                    layoutHelper = LayoutEncoding.forPureInstance(type, instanceSize);
+                    layoutHelper = forPureInstance(type, instanceSize);
                 }
                 monitorOffset = instanceClass.getMonitorFieldOffset();
                 identityHashOffset = instanceClass.getIdentityHashOffset();
             } else if (type.isArray()) {
                 JavaKind storageKind = type.getComponentType().getStorageKind();
                 boolean isObject = (storageKind == JavaKind.Object);
-                layoutHelper = LayoutEncoding.forArray(type, isObject, ObjectLayoutCompilerSupport.getArrayBaseOffset(ol, storageKind), ObjectLayoutCompilerSupport.getArrayIndexShift(ol,
+                layoutHelper = forArrayLike(type, false, isObject, ObjectLayoutCompilerSupport.getArrayBaseOffset(ol, storageKind), ObjectLayoutCompilerSupport.getArrayIndexShift(ol,
                                 storageKind));
                 if (ol.isIdentityHashFieldInObjectHeader() || ol.isIdentityHashFieldAtTypeSpecificOffset()) {
                     identityHashOffset = NumUtil.safeToInt(ol.getObjectHeaderIdentityHashOffset());
@@ -1006,8 +1014,58 @@ public class UniverseBuilder {
                 hub.setClosedTypeWorldData(vtable, type.getTypeID(), type.getTypeCheckStart(), type.getTypeCheckRange(),
                                 type.getTypeCheckSlot(), type.getClosedTypeWorldTypeCheckSlots());
             } else {
-                setOpenTypeWorldData(type, dynamicHubLayout, hub, useOffsets);
+                setOpenTypeWorldData(type, dynamicHubLayout, hub, useOffsets, interfaceHashTables);
             }
+        }
+    }
+
+    private static int forPureInstance(HostedType type, int size) {
+        guaranteeEncoding(type, true, LayoutEncoding.isPureInstance(size),
+                        "Instance type size must be above special values for encoding: " + size);
+        int encoding = LayoutEncoding.forPureInstance(size);
+        guaranteeEncoding(type, true, LayoutEncoding.isPureInstance(encoding), "Instance type encoding denotes an instance");
+        guaranteeEncoding(type, false, LayoutEncoding.isArray(encoding) || LayoutEncoding.isArrayLike(encoding),
+                        "Instance type encoding denotes an array-like object");
+        guaranteeEncoding(type, false, LayoutEncoding.isHybrid(encoding), "Instance type encoding denotes a hybrid");
+        guaranteeEncoding(type, false, LayoutEncoding.isObjectArray(encoding) || LayoutEncoding.isArrayLikeWithObjectElements(encoding),
+                        "Instance type encoding denotes an object array");
+        guaranteeEncoding(type, false, LayoutEncoding.isPrimitiveArray(encoding) || LayoutEncoding.isArrayLikeWithPrimitiveElements(encoding),
+                        "Instance type encoding denotes a primitive array");
+        guaranteeEncoding(type, true, LayoutEncoding.getPureInstanceAllocationSize(encoding).equal(Word.unsigned(size)),
+                        "Instance type encoding size matches type size");
+        return encoding;
+    }
+
+    private static int forArrayLike(HostedType type, boolean isHybrid, boolean objectElements, int arrayBaseOffset, int arrayIndexShift) {
+        assert isHybrid != type.isArray();
+        int encoding = isHybrid ? LayoutEncoding.forHybrid(objectElements, arrayBaseOffset, arrayIndexShift)
+                        : LayoutEncoding.forArray(objectElements, arrayBaseOffset, arrayIndexShift);
+
+        guaranteeEncoding(type, true, LayoutEncoding.isArrayLike(encoding), "Array-like object encoding denotes an array-like object");
+        guaranteeEncoding(type, !isHybrid, LayoutEncoding.isArray(encoding), "Encoding denotes an array");
+        guaranteeEncoding(type, isHybrid, LayoutEncoding.isHybrid(encoding), "Encoding denotes a hybrid");
+        guaranteeEncoding(type, false, LayoutEncoding.isPureInstance(encoding), "Array-like object encoding denotes an instance type");
+        guaranteeEncoding(type, objectElements, LayoutEncoding.isArrayLikeWithObjectElements(encoding),
+                        "Encoding denotes an array-like object with object elements");
+        guaranteeEncoding(type, !objectElements, LayoutEncoding.isArrayLikeWithPrimitiveElements(encoding),
+                        "Encoding denotes an array-like object with primitive elements");
+        guaranteeEncoding(type, !isHybrid && objectElements, LayoutEncoding.isObjectArray(encoding), "Encoding denotes an object array");
+        guaranteeEncoding(type, !isHybrid && !objectElements, LayoutEncoding.isPrimitiveArray(encoding), "Encoding denotes a primitive array");
+        guaranteeEncoding(type, true, LayoutEncoding.getArrayBaseOffset(encoding).equal(Word.unsigned(arrayBaseOffset)),
+                        "Encoding denotes a base offset of " + arrayBaseOffset + " (actual value: " + LayoutEncoding.getArrayBaseOffset(encoding) + ')');
+        guaranteeEncoding(type, true, LayoutEncoding.getArrayIndexShift(encoding) == arrayIndexShift,
+                        "Encoding denotes an index shift of " + arrayIndexShift + " (actual value: " + LayoutEncoding.getArrayIndexShift(encoding) + ')');
+        return encoding;
+    }
+
+    private static void guaranteeEncoding(HostedType type, boolean expected, boolean actual, String description) {
+        if (actual != expected) {
+            throw VMError.shouldNotReachHere(description + ": expected to be " + expected + ". " +
+                            "This error is caused by an incorrect compact encoding of a type " +
+                            "(a class, array or a primitive). The error occurred with the following type, but also could be caused " +
+                            "by characteristics of the overall type hierarchy: " + type + ". Please report this problem and the " +
+                            "conditions in which it occurs and include any noteworthy characteristics of the type hierarchy and " +
+                            "architecture of the application and the libraries and frameworks it uses.");
         }
     }
 
@@ -1015,14 +1073,16 @@ public class UniverseBuilder {
      * See {@link DynamicHubUtils#computeOpenTypeWorldTypeCheckData} for details on the
      * {@link DynamicHub} type check layout in the open type world.
      */
-    private static void setOpenTypeWorldData(HostedType type, DynamicHubLayout dynamicHubLayout, DynamicHub hub, boolean useOffsets) {
+    private static void setOpenTypeWorldData(HostedType type, DynamicHubLayout dynamicHubLayout, DynamicHub hub, boolean useOffsets, Map<LongBuffer, long[]> interfaceHashTables) {
         boolean implementsMethods = type.itableStartingOffsets.length > 0;
         int numClassTypes = type.numClassTypes;
         int[] typeHierarchy = new int[numClassTypes];
         System.arraycopy(type.openTypeWorldTypeCheckSlots, 0, typeHierarchy, 0, numClassTypes);
 
-        int[] interfaceIDs = new int[type.numInterfaceTypes];
-        System.arraycopy(type.openTypeWorldTypeCheckSlots, numClassTypes, interfaceIDs, 0, type.numInterfaceTypes);
+        if (type.isArray()) {
+            VMError.guarantee(!implementsMethods, "Array types must not have interface dispatch tables: %s", type);
+        }
+        int[] interfaceIDs = Arrays.copyOfRange(type.openTypeWorldTypeCheckSlots, numClassTypes, type.openTypeWorldTypeCheckSlots.length);
         int[] iTableOffsets = type.itableStartingOffsets;
 
         long vTableOffset = dynamicHubLayout.vTableOffset();
@@ -1031,10 +1091,15 @@ public class UniverseBuilder {
         DynamicHubUtils.TypeCheckData typeCheckData = DynamicHubUtils.computeOpenTypeWorldTypeCheckData(implementsMethods, typeHierarchy, interfaceIDs, iTableOffsets, vTableOffset,
                         vTableSlotSize);
 
+        long[] interfaceHashTable = typeCheckData.openTypeWorldInterfaceHashTable();
+        if (interfaceHashTable != null) {
+            interfaceHashTable = interfaceHashTables.computeIfAbsent(LongBuffer.wrap(interfaceHashTable), LongBuffer::array);
+        }
+
         MethodRef[] vtable = createVTable(type.openTypeWorldDispatchTables, useOffsets);
         hub.setOpenTypeWorldData(vtable, type.getTypeID(), type.getInterfaceID(), type.getTypeIDDepth(), type.getNumClassTypes(), typeCheckData.numIterableInterfaces(),
                         typeCheckData.openTypeWorldTypeCheckSlots(),
-                        typeCheckData.openTypeWorldInterfaceHashTable(), typeCheckData.openTypeWorldInterfaceHashParam());
+                        interfaceHashTable, typeCheckData.openTypeWorldInterfaceHashParam());
     }
 
     private static MethodRef[] createVTable(HostedMethod[] methods, boolean useOffsets) {
